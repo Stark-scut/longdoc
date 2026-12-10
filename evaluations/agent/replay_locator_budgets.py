@@ -1,4 +1,4 @@
-"""Replay the 48 terminal Locator failures with budgets 2048 and 4096 on one shared GPU."""
+"""Replay the same 48 terminal Locator failures with selected thinking budgets on one GPU."""
 
 import argparse
 from collections import Counter
@@ -18,6 +18,8 @@ from agent.documents import select_cases
 from agent.launcher import cleanup_guard, interrupt_handler, launch, port_available, server_command, stop_groups, wait_ready
 from agent.logging import atomic, read
 from agent.retrieval import check_service, load_index
+from agent.scoring import metrics
+from agent.tools import schemas
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,8 +66,25 @@ def select_failures(source):
     return run, cohort, indices
 
 
+def parse_budget(value):
+    if value.lower() == "none":
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Use 'none' or an integer thinking budget.") from exc
+
+
+def budget_folder(output, budget):
+    return output / ("budget_unlimited" if budget is None else f"budget{budget}")
+
+
+def budget_label(budget):
+    return "No thinking budget" if budget is None else f"Budget {budget}"
+
+
 def evaluation_args(options, budget, indices):
-    folder = options.output_dir / f"budget{budget}"
+    folder = budget_folder(options.output_dir, budget)
     return agent_parser().parse_args(["eval", "--no-serve", "--gpu-ids", str(options.gpu_id),
                                       "--ports", str(options.port), "--concurrency", str(options.concurrency),
                                       "--shard-strategy", "document", "--document-window", "4", "--asset-mode", "reference",
@@ -82,6 +101,7 @@ def stats(root, indices):
     selected = [rows[i] for i in indices]
     locator_ends = Counter(row["stop_reason"] for row in selected
                            if row.get("stop_reason") in TARGETS and terminal_role(root, row) == "locator")
+    acc, f1 = metrics(selected)
     return {
         "Locator truncations": locator_ends["output_truncated"],
         "Locator timeouts": locator_ends["timeout"],
@@ -91,19 +111,22 @@ def stats(root, indices):
         "Scored": sum(row.get("scoring_status") == "scored" for row in selected),
         "Official full score": sum(row["score"] == 1 for row in selected),
         "Pending": sum(row.get("scoring_status") not in {"scored", "not_answered", "error"} for row in selected),
-        "Official ACC": f"{sum(row['score'] for row in selected) / len(selected):.2%}",
+        "Official ACC": f"{acc:.2%}",
+        "Official F1": f"{f1:.2%}",
     }
 
 
-def write_comparison(output, source, cohort):
+def write_comparison(output, source, cohort, budgets=BUDGETS):
     groups = [("All terminal Locator failures", list(cohort))]
     groups.extend((f"Original {reason} questions", [i for i, stop in cohort.items() if stop == reason]) for reason in TARGETS)
     lines = ["# Locator thinking budget replay", "",
-             "The same questions are used in each column. Failed and pending questions count as zero.", ""]
+             "Each replay uses the current Agent tool schema and the same questions. "
+             "The original run is the historical cohort reference. Failed and pending questions count as zero.", ""]
+    header = ["Metric", "Original (historical)", *(budget_label(budget) for budget in budgets)]
     for title, indices in groups:
-        columns = [stats(root, indices) for root in (source, *(output / f"budget{n}" for n in BUDGETS))]
+        columns = [stats(root, indices) for root in (source, *(budget_folder(output, budget) for budget in budgets))]
         lines.extend([f"## {title} ({len(indices)})", "",
-                      "| Metric | Original | Budget 2048 | Budget 4096 |", "|---|---:|---:|---:|"])
+                      "| " + " | ".join(header) + " |", "|---|" + "---:|" * (len(header) - 1)])
         for metric in columns[0]:
             values = [str(column[metric]) if column is not None else "—" for column in columns]
             lines.append("| " + " | ".join([metric, *values]) + " |")
@@ -111,7 +134,7 @@ def write_comparison(output, source, cohort):
     (output / "comparison.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-def run_replay(options, config, indices, cohort, command):
+def run_replay(options, config, arm_configs, indices, cohort, command):
     output = options.output_dir
     check_service(config["colembed"])
     if not port_available(options.port):
@@ -141,13 +164,12 @@ def run_replay(options, config, indices, cohort, command):
                                                   "pid": server.pid, "command": command, "model_runner": "V1"})
                 print(f"Starting GPU {options.gpu_id}; vLLM log {log_dir / 'server.log'}", flush=True)
                 wait_ready(servers, [options.port], config, options.ready_timeout)
-                for budget in BUDGETS:
+                for budget, arm_config in arm_configs.items():
                     if server.poll() is not None:
                         raise RuntimeError(f"vLLM exited; inspect {log_dir / 'server.log'}")
-                    print(f"Running Locator budget {budget} on {len(cohort)} questions", flush=True)
-                    arm_config = validate({**config, "locator_thinking_token_budget": budget})
+                    print(f"Running {budget_label(budget)} on {len(cohort)} questions", flush=True)
                     status = launch(evaluation_args(options, budget, indices), arm_config)
-                    write_comparison(output, options.source_dir, cohort)
+                    write_comparison(output, options.source_dir, cohort, arm_configs)
                     if status:
                         return status
         except KeyboardInterrupt:
@@ -163,6 +185,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, default=SOURCE)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    parser.add_argument("--budgets", nargs="+", type=parse_budget, default=BUDGETS,
+                        help="Locator budgets to run in order. Use 'none' for thinking without a separate budget.")
     parser.add_argument("--colembed-url", default="http://127.0.0.1:18092")
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--port", type=int, default=18071)
@@ -174,6 +198,8 @@ def main(argv=None):
     if (args.gpu_id < 0 or not 1 <= args.port <= 65535 or args.concurrency < 1 or args.ready_timeout <= 0 or
             not 0 < args.gpu_memory_utilization < 1 or not args.colembed_url.startswith(("http://", "https://"))):
         parser.error("Check GPU ID, port, concurrency, memory fraction, readiness timeout and ColEmbed URL")
+    if len(set(args.budgets)) != len(args.budgets):
+        parser.error("Pass each thinking budget at most once")
     args.source_dir, args.output_dir = args.source_dir.resolve(), args.output_dir.resolve()
     if args.output_dir.is_relative_to(args.source_dir) or args.source_dir.is_relative_to(args.output_dir):
         parser.error("Use a separate output directory outside the original run")
@@ -187,12 +213,18 @@ def main(argv=None):
             raise ValueError("The local ColEmbed index differs from the source experiment")
         config["server"]["gpu_memory_utilization"] = args.gpu_memory_utilization
         config = validate(config)
+        arm_configs = {budget: validate({**config, "locator_thinking_token_budget": budget})
+                       for budget in args.budgets}
         command = server_command(config, args.port, args.concurrency)
+        reasoner_tool = next(tool["function"] for tool in schemas(config["read_page_max"])
+                             if tool["function"]["name"] == "call_reasoner")
         plan = {"source": str(args.source_dir), "source_fingerprint": run["fingerprint"],
                 "original_stop_reasons": {str(i): reason for i, reason in cohort.items()},
                 "gpu": args.gpu_id, "port": args.port, "concurrency": args.concurrency,
-                "gpu_memory_utilization": args.gpu_memory_utilization, "colembed": config["colembed"], "budgets": list(BUDGETS)}
-        print(f"Selected 48 questions: {TARGETS}; budgets {BUDGETS}. Output: {args.output_dir}", flush=True)
+                "gpu_memory_utilization": args.gpu_memory_utilization, "colembed": config["colembed"],
+                "budgets": list(arm_configs), "call_reasoner_parameters": reasoner_tool["parameters"]}
+        print(f"Selected {len(cohort)} questions: {dict(Counter(cohort.values()))}; "
+              f"budgets {list(arm_configs)}. Output: {args.output_dir}", flush=True)
         if args.dry_run:
             print(f"CUDA_VISIBLE_DEVICES={args.gpu_id} VLLM_USE_V2_MODEL_RUNNER=0 {shlex.join(command)}")
             print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -207,7 +239,7 @@ def main(argv=None):
             if path.exists() and read(path) != plan:
                 raise ValueError("Replay plan differs from the saved run; use a separate --output-dir")
             atomic(path, plan)
-            return run_replay(args, config, indices, cohort, command)
+            return run_replay(args, config, arm_configs, indices, cohort, command)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         parser.exit(1, f"ERROR: {exc}\n")
 
