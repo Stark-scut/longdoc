@@ -241,6 +241,8 @@ def main(argv=None):
     parser.add_argument("--gpu-ids", default="1,2", help="任意数量不同物理卡，例如0,1,2,3或1,4,5。")
     parser.add_argument("--shard-strategy", choices=("sample", "document"), default="sample",
                         help="sample按题号取模；document将同PDF固定到同一GPU，按全量题数平衡。切换策略需新目录。")
+    parser.add_argument("--document-scheduling", action=argparse.BooleanOptionalAction, default=True,
+                        help="关闭后在各卡分片内按题并发，不等待PDF预热或窗口。")
     parser.add_argument("--document-warmup", action=argparse.BooleanOptionalAction, default=True,
                         help="document模式逐PDF处理，先完成首题再并发其余题以复用前缀。")
     parser.add_argument("--document-window", type=int, default=1,
@@ -281,7 +283,10 @@ def main(argv=None):
                         help="足以保留全部 images_1024 页图；不足时拒绝运行，避免静默缩图。")
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--extract-max-tokens", type=int, default=2048)
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=False,
+                        help="仅对回答生成开启 thinking，短答案抽取始终关闭。")
+    evaluation.add_thinking_budget_argument(parser)
+    evaluation.add_answer_sampling_arguments(parser)
     parser.add_argument("--extract-temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=False,
@@ -296,6 +301,8 @@ def main(argv=None):
     parser.add_argument("--watch", action="store_true", help="只读显示现有任务进度、吞吐和 ETA，不启动或停止服务。")
     parser.add_argument("--progress-interval", type=float, default=5, help="主进度条或 watch 刷新间隔，秒。")
     args = parser.parse_args(argv)
+    generation_sampling = evaluation.parse_answer_sampling(parser, args)
+    evaluation.validate_thinking_budget(parser, args.thinking_token_budget, args.enable_thinking, args.max_tokens)
     if (args.watch or args.merge_only) and args.output_dir:
         saved_path = args.output_dir / "run_config.json"
         if saved_path.is_file():
@@ -322,7 +329,12 @@ def main(argv=None):
         parser.error("ports数量应与GPU相同，且各自是不同有效端口")
     args.ports = ",".join(map(str, ports))
     if args.output_dir is None:
-        args.output_dir = WORKDIR / f"output/mmlongbench/qwen35_1024_{len(gpus)}replicas_bf16"
+        name = f"qwen35_1024_{len(gpus)}replicas_bf16"
+        if args.enable_thinking:
+            name += "_thinking"
+        if args.thinking_token_budget is not None:
+            name += f"_budget{args.thinking_token_budget}"
+        args.output_dir = WORKDIR / "output/mmlongbench" / name
     if args.max_model_len is None:
         try: args.max_model_len = native_context(args.model_path)
         except ValueError as exc: parser.error(str(exc))
@@ -338,7 +350,7 @@ def main(argv=None):
             or args.max_model_len <= args.max_tokens or args.max_pixels < 65536
             or min(args.document_window, args.warmup_concurrency, args.extraction_concurrency) < 1
             or min(args.document_token_budget, args.page_content_cache_mb, args.seed) < 0
-            or any(not math.isfinite(t) or t < 0 for t in (args.temperature, args.extract_temperature))
+            or not math.isfinite(args.extract_temperature) or args.extract_temperature < 0
             or min(args.timeout, args.ready_timeout, args.progress_interval) <= 0):
         parser.error("检查并发、显存比例、offload、上下文、输出预算、超时和 limit 参数。")
     args.output_dir = args.output_dir.resolve()
@@ -374,23 +386,34 @@ def main(argv=None):
     else:
         print(f"共 {len(selected)} 题；分片策略={args.shard_strategy}；显式启用每卡 CPU offload={args.cpu_offload_gb} GiB。", flush=True)
     print("每卡题数：" + str([owners[:len(selected)].count(i) for i in range(len(gpus))]), flush=True)
-    print(f"images={args.images_dir}；thinking=false；结果目录={args.output_dir}", flush=True)
+    print(f"images={args.images_dir}；thinking={str(args.enable_thinking).lower()}；结果目录={args.output_dir}", flush=True)
+    if args.thinking_token_budget is not None:
+        print(f"思考上限={args.thinking_token_budget}；回答总输出上限={args.max_tokens}。", flush=True)
     print(f"max_model_len={args.max_model_len}；超长前缀截断={args.truncate_long_documents}；"
           f"请求输入上限={args.input_token_limit}；有效输入预算={min(args.input_token_limit, args.max_model_len-args.max_tokens)}", flush=True)
     print(f"每卡客户端并发={args.concurrency}；vLLM max_num_seqs={args.max_num_seqs}；"
           f"max_num_batched_tokens={args.max_num_batched_tokens}。", flush=True)
     print(f"图像预处理缓存={args.mm_processor_cache_gb} GiB/进程；"
           f"prefix caching={args.enable_prefix_caching}；enforce eager={args.enforce_eager}。", flush=True)
-    print(f"temperature={args.temperature}；提取temperature={args.extract_temperature}；seed={args.seed}；"
-          f"batch invariant={args.batch_invariant}；PDF窗口={args.document_window}；"
-          f"冷请求上限={args.warmup_concurrency}；提取上限={args.extraction_concurrency}。", flush=True)
+    print(f"回答采样={generation_sampling}；提取temperature={args.extract_temperature}；seed={args.seed}；"
+          f"batch invariant={args.batch_invariant}。", flush=True)
+    if args.shard_strategy == "document" and args.document_scheduling:
+        print(f"PDF窗口={args.document_window}；冷请求上限={args.warmup_concurrency}；"
+              f"提取上限={args.extraction_concurrency}。", flush=True)
+    else:
+        print("各卡分片内按题并发，回答和抽取共用客户端并发额度。", flush=True)
 
     # 整体检查一次；各工作进程还会检查自己的分片，保证直接调用它们也安全。
     page_sets = evaluation.sample_page_sets(args.images_dir, selected)
     try:
         # Keep provenance stable when --limit expands on a later resume.
-        evidence = evaluation.evidence_inputs(args, samples, evaluation.sample_page_sets(args.images_dir, samples)) \
-            if args.evidence_ocr_crops else None
+        evidence = None
+        if args.evidence_ocr_crops:
+            all_page_sets = evaluation.sample_page_sets(args.images_dir, samples)
+            evidence = evaluation.evidence_inputs(args, samples, all_page_sets)
+            checked = evidence.verify_replay(selected, page_sets)
+            if checked:
+                print(f"已逐题核对 {checked} 题的页图、OCR、crop 内容及顺序，与原 Reasoner 请求一致。", flush=True)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     image_sets = [evidence.image_paths(paths) for paths in page_sets] if evidence else page_sets
@@ -434,12 +457,18 @@ def main(argv=None):
                    "--base-url", f"http://127.0.0.1:{port}/v1", "--model", "qwen35-mmlongbench",
                    "--num-shards", str(len(gpus)), "--shard-index", str(shard),
                    "--shard-strategy", args.shard_strategy,
+                   "--document-scheduling" if args.document_scheduling else "--no-document-scheduling",
                    "--document-warmup" if args.document_warmup else "--no-document-warmup",
                    "--concurrency", str(args.concurrency), "--native-resolution",
                    "--max-model-len", str(args.max_model_len), "--max-pixels", str(args.max_pixels),
                    "--max-tokens", str(args.max_tokens), "--extract-max-tokens", str(args.extract_max_tokens),
-                   "--timeout", str(args.timeout), "--limit", str(args.limit), "--no-enable-thinking"]
-        command += ["--temperature", str(args.temperature), "--extract-temperature", str(args.extract_temperature),
+                   "--timeout", str(args.timeout), "--limit", str(args.limit),
+                   "--enable-thinking" if args.enable_thinking else "--no-enable-thinking"]
+        if args.thinking_token_budget is not None:
+            env["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+            command += ["--thinking-token-budget", str(args.thinking_token_budget)]
+        command += evaluation.answer_sampling_cli(generation_sampling)
+        command += ["--extract-temperature", str(args.extract_temperature),
                     "--seed", str(args.seed), "--batch-invariant" if args.batch_invariant else "--no-batch-invariant",
                     "--document-window", str(args.document_window),
                     "--warmup-concurrency", str(args.warmup_concurrency),
@@ -474,7 +503,8 @@ def main(argv=None):
     except BlockingIOError:
         parser.error("该 output-dir 已有评测进程在运行。")
     config = {key: value for key, value in vars(args).items()
-              if key not in {"limit", "concurrency", "timeout", "ready_timeout", "dry_run", "merge_only"}}
+              if key not in {"limit", "concurrency", "timeout", "ready_timeout", "dry_run", "merge_only"}
+              and (value is not None or key not in evaluation.ANSWER_SAMPLING_TYPES)}
     config = json.loads(json.dumps(config, default=str))
     config["concurrency"] = args.concurrency
     config["input_sha256"] = hashlib.sha256(args.input.read_bytes()).hexdigest()
@@ -488,7 +518,7 @@ def main(argv=None):
     runtime_keys = {"concurrency", "max_num_seqs", "max_num_batched_tokens", "progress_interval", "watch",
                     "cpu_offload_gb", "max_model_len", "mm_processor_cache_gb", "enable_prefix_caching",
                     "enforce_eager", "max_cudagraph_capture_size", "gpu_ids", "selected_count"}
-    runtime_keys.update({"document_window", "warmup_concurrency", "extraction_concurrency",
+    runtime_keys.update({"document_scheduling", "document_window", "warmup_concurrency", "extraction_concurrency",
                          "document_token_budget", "page_content_cache_mb"})
     if args.truncate_long_documents:
         runtime_keys.discard("max_model_len")
@@ -499,7 +529,10 @@ def main(argv=None):
         old_config.setdefault("truncate_long_documents", False)
         old_config.setdefault("shard_strategy", "sample")
         old_config.setdefault("document_warmup", True)
+        old_config.setdefault("document_scheduling", True)
         old_config.setdefault("input_token_limit", 260000)
+        old_config.setdefault("enable_thinking", False)
+        old_config.setdefault("thinking_token_budget", None)
         for key, default in (("evidence_ocr_crops", False), ("blocks", None), ("crop_root", None)):
             old_config.setdefault(key, default)
         if ({k: v for k, v in old_config.items() if k not in runtime_keys} !=

@@ -14,12 +14,14 @@ class Failure(Exception):
     def as_dict(self):
         return {"code": self.code, "message": self.message, "retryable": self.retryable}
 
-def completed(response):
+def completed(response, *, allow_truncated=False):
     choices = response.get("choices") or []
     if not choices or not isinstance(choices[0].get("message"), dict):
         raise Failure("invalid_response", "Missing assistant choice/message")
     choice = choices[0]
     if choice.get("finish_reason") == "length":
+        if allow_truncated:
+            return choice
         raise Failure("output_truncated", "Model output reached max_tokens")
     if choice.get("finish_reason") not in {"stop", "tool_calls"}:
         raise Failure("unexpected_finish", "finish_reason=" + str(choice.get("finish_reason")))
@@ -31,11 +33,15 @@ class Client:
         self.http = httpx.Client(transport=transport, trust_env=False)
     def close(self):
         self.http.close()
-    def complete(self, role, messages, tools=None, *, tool_choice=None):
+    def complete(self, role, messages, tools=None, *, tool_choice=None, allow_truncated=False):
         spec = self.config["roles"][role]
         body = {"model": spec["model"], "messages": copy.deepcopy(messages),
                 "max_tokens": spec["max_tokens"], "temperature": 0, "seed": self.config["seed"],
                 "stream": False, "chat_template_kwargs": {"enable_thinking": spec["thinking"]}}
+        if role == "locator":
+            budget = self.config.get("locator_thinking_token_budget")
+            if budget is not None:
+                body["thinking_token_budget"] = budget
         if role != "extractor":
             body["mm_processor_kwargs"] = {"min_pixels": self.config["min_pixels"],
                                            "max_pixels": self.config["max_pixels"]}
@@ -82,7 +88,7 @@ class Client:
                         self.audit.usage[key] += value
                 self.audit.emit("llm_response", role=role, request_id=request_id,
                                 seconds=duration, response=result)
-                completed(result)
+                completed(result, allow_truncated=allow_truncated)
                 return result
             duration = time.monotonic() - start
             self.audit.seconds[role] += duration

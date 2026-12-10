@@ -190,15 +190,28 @@ def context_overflow(error):
         "maximum context", "context length", "max_model_len", "longer than the maximum"))
 
 
+def evidence_generation_messages(question, evidence, instruction=INSTRUCTION):
+    return [{"role": "user", "content": [
+        {"type": "text", "text": instruction}, *evidence,
+        {"type": "text", "text": "Question: " + question},
+    ]}]
+
+
 def generation_messages(paths, question, evidence=None):
-    content = (page_content(paths) if evidence is None else
-               [{"type": "text", "text": INSTRUCTION}] + _page_content_cache.get(paths, evidence.content))
-    return [{"role": "user", "content": content +
+    if evidence is not None:
+        return evidence_generation_messages(question, _page_content_cache.get(paths, evidence.content))
+    return [{"role": "user", "content": page_content(paths) +
              [{"type": "text", "text": "Question: " + question}]}]
 
 
+def extraction_messages(question, response, prompt):
+    return [{"role": "user", "content": prompt},
+            {"role": "assistant", "content": "\n\nQuestion:{}\nAnalysis:{}\n".format(question, response)}]
+
+
 def chat(session, base_url, model, key, messages, max_tokens, timeout, thinking,
-         temperature=0.0, max_pixels=None, min_pixels=65536, seed=None):
+         temperature=0.0, max_pixels=None, min_pixels=65536, seed=None,
+         thinking_token_budget=None, sampling=None):
     payload = {
         "model": model, "messages": messages, "temperature": temperature,
         "max_tokens": max_tokens, "stream": False,
@@ -206,6 +219,10 @@ def chat(session, base_url, model, key, messages, max_tokens, timeout, thinking,
     }
     if seed is not None:
         payload["seed"] = seed
+    if sampling:
+        payload.update(sampling)
+    if thinking_token_budget is not None:
+        payload["thinking_token_budget"] = thinking_token_budget
     if max_pixels is not None:
         payload["mm_processor_kwargs"] = {"min_pixels": min_pixels, "max_pixels": max_pixels}
     headers = {"Authorization": "Bearer " + key} if key else {}
@@ -222,14 +239,9 @@ def chat(session, base_url, model, key, messages, max_tokens, timeout, thinking,
                 raise ValueError(f"HTTP {response.status_code}: {response.text[:2000]}")
             result = response.json()
             choice = result["choices"][0]
-            text = choice["message"].get("content") or ""
-            if not text.strip():
-                raise ValueError(
-                    f"正文为空，finish_reason={choice.get('finish_reason')}；"
-                    "若思考耗尽输出预算，可关闭思考或增加 max_tokens。"
-                )
             message = choice["message"]
-            return text, {"finish_reason": choice.get("finish_reason"),
+            text = message.get("content") or ""
+            return text if text.strip() else "", {"finish_reason": choice.get("finish_reason"),
                           "usage": result.get("usage"), "id": result.get("id"),
                           "model": result.get("model"), "elapsed_seconds": time.monotonic() - started,
                           "reasoning": message.get("reasoning") or message.get("reasoning_content")}
@@ -237,6 +249,61 @@ def chat(session, base_url, model, key, messages, max_tokens, timeout, thinking,
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
+
+
+def require_answer_text(text, info):
+    if not text:
+        raise ValueError(f"正文为空，finish_reason={info.get('finish_reason')}。")
+
+
+ANSWER_SAMPLING_TYPES = {
+    "temperature": float,
+    "top_p": float,
+    "top_k": int,
+    "min_p": float,
+    "presence_penalty": float,
+    "repetition_penalty": float,
+}
+
+
+def add_answer_sampling_arguments(parser, *, default_temperature=0.0):
+    for name, value_type in ANSWER_SAMPLING_TYPES.items():
+        parser.add_argument(
+            "--" + name.replace("_", "-"), type=value_type,
+            default=default_temperature if name == "temperature" else None,
+            help=f"{name} for answer generation.",
+        )
+
+
+def parse_answer_sampling(parser, args):
+    settings = {name: value for name in ANSWER_SAMPLING_TYPES
+                if (value := getattr(args, name)) is not None}
+    if any(not math.isfinite(value) for value in settings.values()):
+        parser.error("回答采样参数必须是有限数值。")
+    if settings.get("temperature", 0) < 0 or settings.get("top_k", 0) < -1:
+        parser.error("--temperature 必须非负；--top-k 必须至少为 -1。")
+    if not 0 < settings.get("top_p", 1) <= 1 or not 0 <= settings.get("min_p", 0) <= 1:
+        parser.error("--top-p 取值为 (0, 1]；--min-p 取值为 [0, 1]。")
+    if not -2 <= settings.get("presence_penalty", 0) <= 2 or settings.get("repetition_penalty", 1) <= 0:
+        parser.error("--presence-penalty 取值为 [-2, 2]；--repetition-penalty 必须为正。")
+    return settings
+
+
+def answer_sampling_cli(settings):
+    command = []
+    for name, value in settings.items():
+        command.extend(("--" + name.replace("_", "-"), str(value)))
+    return command
+
+
+def add_thinking_budget_argument(parser):
+    parser.add_argument("--thinking-token-budget", type=int,
+                        help="回答思考 token 上限，计入 --max-tokens；抽取不使用此参数。")
+
+
+def validate_thinking_budget(parser, budget, enable_thinking, max_tokens):
+    if budget is not None and (not enable_thinking or not 0 <= budget < max_tokens):
+        parser.error("--thinking-token-budget 需要 --enable-thinking，且必须为非负整数并小于 --max-tokens。")
 
 
 def parse_prediction(extracted):
@@ -311,6 +378,8 @@ def main(argv=None):
     parser.add_argument("--num-shards", type=int, default=1, help="按原始题号取模分片，配合独立 output 使用。")
     parser.add_argument("--shard-index", type=int, default=0, help="分片编号，从 0 开始。")
     parser.add_argument("--shard-strategy", choices=("sample", "document"), default="sample")
+    parser.add_argument("--document-scheduling", action=argparse.BooleanOptionalAction, default=True,
+                        help="关闭后在当前分片内按题并发，不等待PDF预热或窗口。")
     parser.add_argument("--document-warmup", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--document-window", type=int, default=1,
                         help="每卡活跃PDF上限；1保留逐PDF模式，>1启用滚动推理/提取流水线。")
@@ -324,7 +393,7 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--extract-max-tokens", type=int, default=2048)
     parser.add_argument("--timeout", type=float, default=900)
-    parser.add_argument("--temperature", type=float, default=0.0)
+    add_answer_sampling_arguments(parser)
     parser.add_argument("--extract-temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=False,
@@ -340,20 +409,24 @@ def main(argv=None):
     parser.add_argument("--input-token-limit", type=int, default=260000)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=False,
                         help="与归档脚本一致，回答默认关闭思考；--enable-thinking 可开启。抽取固定关闭思考。")
+    add_thinking_budget_argument(parser)
     parser.add_argument("--dry-run", action="store_true", help="仅检查题目和所有页图，不调用 API、不写结果。")
     args = parser.parse_args(argv)
+    generation_sampling = parse_answer_sampling(parser, args)
+    validate_thinking_budget(parser, args.thinking_token_budget, args.enable_thinking, args.max_tokens)
     if args.output is None:
         filename = "qwen35_direct.json" if args.enable_thinking else "qwen35_direct_no_thinking.json"
         if args.native_resolution:
             filename = filename.replace(".json", "_native.json")
         if args.evidence_ocr_crops:
             filename = filename.replace(".json", "_gold_ocr_crops.json")
+        if args.thinking_token_budget is not None:
+            filename = filename.replace(".json", f"_budget{args.thinking_token_budget}.json")
         if args.num_shards > 1:
             filename = filename.replace(".json", f".shard{args.shard_index}.json")
         args.output = WORKDIR / "output/mmlongbench" / filename
     if (args.limit < 0 or args.concurrency <= 0 or args.max_tokens <= 0
             or args.extract_max_tokens <= 0 or args.timeout <= 0
-            or not math.isfinite(args.temperature) or args.temperature < 0
             or not math.isfinite(args.extract_temperature) or args.extract_temperature < 0
             or args.seed < 0 or args.max_pixels < 65536
             or min(args.document_window, args.warmup_concurrency, args.extraction_concurrency) < 1
@@ -425,9 +498,11 @@ def main(argv=None):
     generation_config = {"base_url": args.base_url.rstrip("/"), "model": args.model,
                          "images_dir": str(args.images_dir.resolve()), "max_tokens": args.max_tokens,
                          "enable_thinking": args.enable_thinking, "instruction": INSTRUCTION,
-                         "temperature": args.temperature, "seed": args.seed,
+                         **generation_sampling, "seed": args.seed,
                          "batch_invariant": args.batch_invariant,
                          "min_pixels": 65536, "max_pixels": args.max_pixels}
+    if args.thinking_token_budget is not None:
+        generation_config["thinking_token_budget"] = args.thinking_token_budget
     if args.native_resolution:
         generation_config.update(min_pixels=1024, native_resolution=True,
                                  spatial_factor=32, max_model_len=args.max_model_len)
@@ -497,12 +572,14 @@ def main(argv=None):
     metadata["concurrency"] = args.concurrency
     metadata["document_warmup"] = args.document_warmup
     metadata["document_scheduler"] = {name: getattr(args, name) for name in (
-        "document_window", "warmup_concurrency", "extraction_concurrency",
+        "document_scheduling", "document_window", "warmup_concurrency", "extraction_concurrency",
         "document_token_budget", "page_content_cache_mb")}
     save_json(metadata_path, metadata)
     save_json(args.output, records)
     io_lock = threading.Lock()
     stopping = threading.Event()
+    thinking_kwargs = ({"thinking_token_budget": args.thinking_token_budget}
+                       if args.thinking_token_budget is not None else {})
 
     def process(original, generation_only=False):
         if stopping.is_set():
@@ -544,9 +621,9 @@ def main(argv=None):
                         text, info = chat(session, args.base_url, args.model, key,
                                           generation_messages(paths, sample["question"], evidence),
                                           args.max_tokens, args.timeout, args.enable_thinking,
-                                          temperature=args.temperature, max_pixels=args.max_pixels,
+                                          sampling=generation_sampling, max_pixels=args.max_pixels,
                                           min_pixels=1024 if args.native_resolution else 65536,
-                                          seed=args.seed)
+                                          seed=args.seed, **thinking_kwargs)
                         actual = (info.get("usage") or {}).get("prompt_tokens")
                         if truncation and isinstance(actual, int) and actual > truncation["input_token_limit"]:
                             truncation.setdefault("discarded_generations", []).append({
@@ -570,6 +647,7 @@ def main(argv=None):
                 if args.native_resolution:
                     info["context_limit"] = args.max_model_len
                 sample.update(response=text, generation=info, page_count=len(paths), status="predicted")
+                require_answer_text(text, info)
                 if args.native_resolution:
                     sample["estimated_visual_tokens"] = input_image_info(paths, evidence, args.max_pixels)[0]
                 commit()  # 抽取失败时保留已生成的回答。
@@ -578,13 +656,12 @@ def main(argv=None):
                 return
             extracted, info = chat(
                 session, args.extractor_base_url, args.extractor_model, extractor_key,
-                [{"role": "user", "content": prompt},
-                 {"role": "assistant", "content": "\n\nQuestion:{}\nAnalysis:{}\n".format(
-                     sample["question"], sample["response"])}],
+                extraction_messages(sample["question"], sample["response"], prompt),
                 args.extract_max_tokens, args.timeout, False,
                 temperature=args.extract_temperature, seed=args.seed,
             )
             sample.update(extracted_res=extracted, extraction=info)
+            require_answer_text(extracted, info)
             pred = parse_prediction(extracted)
             score = official_score(sample, pred)
             sample.update(pred=pred, score=score, status="complete")
@@ -618,7 +695,8 @@ def main(argv=None):
 
     try:
         with tqdm(total=len(todo), desc=args.stage, unit="题") as bar:
-            if args.shard_strategy == "document" and args.document_window > 1:
+            schedule_documents = args.shard_strategy == "document" and args.document_scheduling
+            if schedule_documents and args.document_window > 1:
                 print(f"滚动PDF上限={args.document_window}；冷请求上限={args.warmup_concurrency}；"
                       f"提取上限={args.extraction_concurrency}；总请求上限={args.concurrency}；"
                       f"前缀token预算={args.document_token_budget}。", flush=True)
@@ -631,7 +709,7 @@ def main(argv=None):
                     token_budget=args.document_token_budget, document_cost=document_cost,
                     warmup=args.document_warmup, stopping=stopping,
                     completed=lambda row: bar.update())
-            elif args.shard_strategy == "document":
+            elif schedule_documents:
                 groups = {}
                 for sample in todo:
                     groups.setdefault(sample["doc_id"], []).append(sample)

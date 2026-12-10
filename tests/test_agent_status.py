@@ -26,7 +26,7 @@ class StatusContracts(Base):
                 bodies.append(body)
                 step = len(bodies) - 1
                 name, args = [('read_page', {'pages': [0]}), ('store', {'pages': [0]}),
-                              ('call_reasoner', {})][step]
+                              ('call_reasoner', {"scope": "all"})][step]
                 return httpx.Response(200, json=reply(tool(name, args, f'id{step}'), 'tool_calls'))
             self.assertNotIn('<agent_status>', json.dumps(body))
             return httpx.Response(200, json=reply({'role': 'assistant', 'content':
@@ -70,10 +70,10 @@ class StatusContracts(Base):
                 turn = len(bodies)
                 name, args = [('read_page', {'pages': [0]}), ('store', {'pages': [0]}),
                               ('read_page', {'pages': [1]}), ('store', {'pages': [1]}),
-                              ('call_reasoner', {})][turn - 1]
+                              ('call_reasoner', {"scope": "all"})][turn - 1]
                 message = tool(name, args, f'id{turn}')
                 if turn == 2:
-                    message['tool_calls'] += tool('call_reasoner', {}, 'insufficient')['tool_calls']
+                    message['tool_calls'] += tool('call_reasoner', {"scope": "all"}, 'insufficient')['tool_calls']
                 return httpx.Response(200, json=reply(message, 'tool_calls'))
             reasoner_bodies.append(body)
             value = {'status': 'insufficient', 'missing': missing} if len(reasoner_bodies) == 1 else {
@@ -114,12 +114,12 @@ class StatusContracts(Base):
                 turn = len(bodies)
                 if turn == 1:
                     message = tool('store', {'pages': [0]}, 'unread')
-                    message['tool_calls'] += tool('call_reasoner', {}, 'skipped')['tool_calls']
+                    message['tool_calls'] += tool('call_reasoner', {"scope": "all"}, 'skipped')['tool_calls']
                 elif turn == 2:
                     message = tool('read_page', {'pages': [0]}, 'read')
                 else:
                     message = tool('store', {'pages': [0]}, 'stored')
-                    message['tool_calls'] += tool('call_reasoner', {}, 'reason')['tool_calls']
+                    message['tool_calls'] += tool('call_reasoner', {"scope": "all"}, 'reason')['tool_calls']
                 return httpx.Response(200, json=reply(message, 'tool_calls'))
             return httpx.Response(200, json=reply({'role': 'assistant', 'content':
                                                  '{"status":"answerable","answer":"red"}'}))
@@ -170,7 +170,7 @@ class StatusContracts(Base):
             body = json.loads(request.content)
             if role_of(body) == 'locator':
                 name, args = [('read_page', {'pages': [0]}), ('store', {'pages': [0]}),
-                              ('call_reasoner', {})][turn]
+                              ('call_reasoner', {"scope": "all"})][turn]
                 turn += 1
                 return httpx.Response(200, json=reply(tool(name, args, f'id{turn}'), 'tool_calls'))
             return httpx.Response(200, json=reply({'role': 'assistant', 'content':

@@ -111,6 +111,108 @@ class GoldEvidenceInputs(unittest.TestCase):
         self.assertNotIn('ONLY_PAGE', json.dumps(content))
         self.assertIn('Page 3:', json.dumps(content))
 
+    def test_thinking_budget_saves_reasoning_for_empty_answer_and_retry(self):
+        args = self.args() + ['--enable-thinking', '--thinking-token-budget', '6144']
+        usage = {'completion_tokens': 8192}
+
+        def reply(message, finish_reason):
+            return Mock(ok=True, status_code=200, json=Mock(return_value={
+                'choices': [{'message': message, 'finish_reason': finish_reason}], 'usage': usage,
+            }))
+
+        with patch.object(evaluation.requests, 'Session') as session, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            post = session.return_value.post
+            post.return_value = reply({'content': None, 'reasoning': 'Partial reasoning'}, 'length')
+            self.assertEqual(evaluation.main(args), 1)
+            post.assert_called_once()
+            row = json.loads(self.output.read_text())[0]
+            self.assertEqual(row['status'], 'error')
+            self.assertEqual(row['response'], '')
+            self.assertEqual(row['generation']['reasoning'], 'Partial reasoning')
+            self.assertEqual(row['generation']['finish_reason'], 'length')
+            self.assertEqual(row['generation']['usage'], usage)
+            summary = json.loads(self.output.with_suffix('.summary.json').read_text())
+            self.assertEqual(summary['truncated_answers'], 1)
+            post.reset_mock()
+            post.side_effect = [
+                reply({'content': 'red', 'reasoning_content': 'Recovered reasoning'}, 'stop'),
+                reply({'content': 'Extracted answer: red\nAnswer format: String'}, 'stop'),
+            ]
+            self.assertEqual(evaluation.main(args), 0)
+            generation, extraction = [call.kwargs['json'] for call in post.call_args_list]
+            self.assertEqual(generation['thinking_token_budget'], 6144)
+            self.assertEqual(generation['max_tokens'], 8192)
+            self.assertTrue(generation['chat_template_kwargs']['enable_thinking'])
+            self.assertNotIn('thinking_token_budget', extraction)
+            self.assertFalse(extraction['chat_template_kwargs']['enable_thinking'])
+            row = json.loads(self.output.read_text())[0]
+            self.assertEqual(row['generation']['reasoning'], 'Recovered reasoning')
+            self.assertEqual(row['score'], 1)
+
+    def test_answer_sampling_is_sent_and_recorded_only_for_generation(self):
+        sampling = dict(temperature=1.0, top_p=1.0, top_k=40, min_p=0.0,
+                        presence_penalty=2.0, repetition_penalty=1.0)
+        args = self.args() + evaluation.answer_sampling_cli(sampling)
+        code, (generation, extraction) = self.execute(args)
+        self.assertEqual(code, 0)
+        metadata = json.loads(self.output.with_suffix('.meta.json').read_text())
+        for name, value in sampling.items():
+            self.assertEqual(generation[name], value)
+            self.assertEqual(metadata['generation'][name], value)
+            if name != 'temperature':
+                self.assertNotIn(name, extraction)
+                self.assertNotIn(name, metadata['extraction'])
+        self.assertEqual(extraction['temperature'], 0.0)
+
+    def test_replay_keeps_extra_pages_and_validates_payload(self):
+        paths = tuple(sorted(self.images.glob('*.png')))
+        provider = EvidenceInput([paths], self.blocks, self.crops.parent)
+        case = dict(self.case, benchmark_sample_index=42)
+        case.pop('input_page_indices')
+        agent = self.root / 'agent'
+        frozen = agent / 'snapshot/inputs'
+        frozen.mkdir(parents=True)
+        trace = agent / 'samples/sample_0042/attempt_0001.jsonl'
+        trace.parent.mkdir(parents=True)
+        (frozen / 'assets.json').write_text(json.dumps({'doc': [
+            {'kind': 'page', 'page': i} for i in range(3)]}))
+        (agent / 'merged.json').write_text(json.dumps([dict(
+            case, _sample_index=42, agent_trace=str(trace), score=0)]))
+
+        def request(sequence, round_number, request_paths, correction=False):
+            content = [{'type': 'text', 'text': 'Question: ' + case['question']}]
+            for part in provider.content(request_paths):
+                if part['type'] == 'image_url':
+                    digest = part['image_url']['url'].source['sha256']
+                    part = {'type': 'image_url', 'image_url': {'url': f'asset://{digest}.png'}}
+                content.append(part)
+            messages = [{'role': 'system', 'content': 'Old prompt'}, {'role': 'user', 'content': content}]
+            if correction:
+                messages.append({'role': 'assistant', 'content': 'Old response'})
+            return {'event': 'llm_request', 'role': 'reasoner', 'round': round_number,
+                    'sequence': sequence, 'body': {'messages': messages}}
+
+        events = [request(8, 2, paths[:1]), request(11, 3, paths), request(12, 3, paths, True)]
+        trace.write_text(''.join(json.dumps(event) + '\n' for event in events))
+        with contextlib.redirect_stdout(io.StringIO()):
+            selected = run_answerable.reasoner_evidence_cases([case], agent, {
+                'schema': 3, 'total': 1, 'fingerprint': 'test'})
+        self.assertEqual(selected[0]['input_page_indices'], [0, 1, 2])
+        self.assertEqual(selected[0]['reasoner_request']['sequence'], 11)
+        self.assertEqual(provider.verify_replay(selected, [paths]), 1)
+        self.input.write_text(json.dumps(selected))
+        code, bodies = self.execute(self.args())
+        self.assertEqual(code, 0)
+        self.assertEqual(bodies[0]['messages'][0]['content'][1:-1], provider.content(paths))
+        self.assertEqual(json.loads(self.output.read_text())[0]['score'], 1)
+
+        self.rows[1]['blocks'][0]['content'] = 'Changed OCR'
+        self.write_blocks()
+        changed = EvidenceInput([paths], self.blocks, self.crops.parent)
+        with self.assertRaisesRegex(ValueError, 'Evidence differs'):
+            changed.verify_replay(selected, [paths])
+
     def test_rejects_implicit_all_pages_and_truncation(self):
         for mode in ('implicit', 'truncate'):
             with self.subTest(mode=mode):

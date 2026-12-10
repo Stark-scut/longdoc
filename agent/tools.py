@@ -1,10 +1,14 @@
 """Page search, image-only reads, explicit stores and memory-based reasoning."""
 from collections import Counter
 import json
+import time
 from .client import Failure
 from .documents import tokens
-from .reasoner import reason
+from .reasoner import ReasonerProtocolFailure, reason
 from .retrieval import rank_pages
+
+INITIAL_SEARCH_SOURCE = "controller_initial_search"
+REASONER_ARGUMENTS = {"scope": "all"}
 
 def schemas(max_pages):
     def function(name, description, properties, required):
@@ -22,18 +26,25 @@ def schemas(max_pages):
                  {"pages": pages}, ["pages"]),
         function("call_reasoner",
                  "Reason over ALL pages in evidence memory, with their full images, OCR and crops. "
-                 "Call store first. Takes no arguments and does not change memory.",
-                 {}, []),
+                 'Call store first. Pass {"scope":"all"}. Calling Reasoner does not change memory.',
+                 {"scope": {"type": "string", "enum": [REASONER_ARGUMENTS["scope"]]}}, ["scope"]),
     ]
 
 class Tools:
     def __init__(self, question, evidence, client, audit, config):
         self.question, self.evidence, self.client, self.audit, self.config = question, evidence, client, audit, config
         self.last_reason = None
+        self.reasoner_protocol_failure = None
         self.count = 0
         self.counts = Counter()
 
-    def execute(self, call, *, observed_read_pages=None):
+    def initial_search(self):
+        args = {"query": self.question, "top_k": min(10, len(self.evidence.document.pages))}
+        call = {"function": {"name": "search", "arguments": json.dumps(args, ensure_ascii=False)}}
+        return self.execute(call, controller_initial=True)
+
+    def execute(self, call, *, observed_read_pages=None, controller_initial=False):
+        started = time.monotonic() if controller_initial else None
         self.count += 1
         name = call["function"]["name"]
         self.counts[name] += 1
@@ -80,21 +91,29 @@ class Tools:
                                   "store them on the next turn", True)
                 result = self.evidence.store(pages)
             elif name == "call_reasoner":
-                if args:
-                    raise Failure("invalid_arguments", "call_reasoner takes no arguments; store pages in memory first", True)
-                result = reason(self.question, self.evidence, self.client)
+                if args != REASONER_ARGUMENTS:
+                    raise Failure("invalid_arguments", 'call_reasoner requires exactly {"scope":"all"}', True)
+                result = reason(self.question, self.evidence, self.client, v2=self.config.get("reasoner_v2", False))
                 self.last_reason = result
             else:
                 raise Failure("unknown_tool", name, True)
             outcome = {"ok": True, "tool": name, "result": result,
                        "evidence_pages": sorted(self.evidence.pages), "evidence_version": self.evidence.version}
         except Failure as exc:
+            if isinstance(exc, ReasonerProtocolFailure):
+                self.reasoner_protocol_failure = {"raw_generation": exc.raw, "route": exc.route}
             outcome = {"ok": False, "tool": name, "error": exc.as_dict(),
                        "evidence_pages": sorted(self.evidence.pages), "evidence_version": self.evidence.version}
             parts = []
         # Do not serialize the internal page record/outcome into successful read_page observations.
         content = parts if name == "read_page" and outcome["ok"] else [
             {"type": "text", "text": json.dumps(outcome, ensure_ascii=False)}]
+        if controller_initial:
+            observation = {"type": "text", "text": "<initial_search_result>\n" +
+                           content[0]["text"] + "\n</initial_search_result>"}
+            self.audit.emit("tool_result", name=name, source=INITIAL_SEARCH_SOURCE, arguments=args,
+                            outcome=outcome, observation=observation, seconds=time.monotonic() - started)
+            return observation, outcome
         message = {"role": "tool", "tool_call_id": call["id"], "content": content}
         self.audit.emit("tool_result", name=name, tool_call_id=call["id"], outcome=outcome, message=message)
         return message, outcome

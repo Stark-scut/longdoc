@@ -11,13 +11,105 @@ import httpx
 from test_agent import Base, reply, role_of, tool
 from agent.client import Client, Failure
 from agent.config import validate
-from agent.evaluation import prepare, select_cases, verify
+from agent.evaluation import aggregate, prepare, result_path, select_cases, verify
 from agent.evidence import EvidenceMemory
 from agent.logging import Audit
 from agent.logging import atomic, read
 from agent.loop import Agent, validate_history
 from agent.reasoner import reason
+from agent.scoring import score
 from agent.tools import Tools
+
+
+class ReasonerV2Contracts(Base):
+    def test_insufficient_keeps_memory_and_list_uses_analysis_for_extraction(self):
+        self.config["reasoner_v2"] = True
+        actions = iter([tool("read_page", {"pages": [0]}, "read0"),
+                        tool("store", {"pages": [0]}, "store0"),
+                        tool("call_reasoner", {"scope": "all"}, "reason0"),
+                        tool("read_page", {"pages": [1]}, "read1"),
+                        tool("store", {"pages": [1]}, "store1"),
+                        tool("call_reasoner", {"scope": "all"}, "reason1")])
+        first = True
+
+        def handler(request):
+            nonlocal first
+            body = json.loads(request.content)
+            messages = body["messages"]
+            finish = "stop"
+            if body.get("tools"):
+                message = next(actions)
+                finish = "tool_calls"
+                if message["tool_calls"][0]["id"] == "read1":
+                    observation = json.loads(messages[-1]["content"][0]["text"])
+                    self.assertEqual(observation["result"]["missing"], [{"missing_claim": "Second color"}])
+                    self.assertEqual(observation["evidence_pages"], [0])
+            elif messages[0]["role"] == "system":
+                self.assertIn("Use `insufficient` only", messages[0]["content"])
+                if first:
+                    first = False
+                    content = '{"analysis":"Only one color", "status":"insufficient", "missing":["Second color"]}'
+                else:
+                    user_content = json.dumps(messages[1]["content"])
+                    self.assertIn("page_index=0", user_content)
+                    self.assertIn("page_index=1", user_content)
+                    content = 'All colors found.\n{"analysis":"One color per page", "status":"answerable", "answer":["red", "white"]}'
+                message = {"role": "assistant", "content": content}
+            else:
+                self.assertEqual(messages[1]["content"],
+                                 '\n\nQuestion:Which colors?\nAnalysis:One color per page\n\n["red", "white"]\n')
+                message = {"role": "assistant", "content": 'Extracted answer: ["red", "white"]\nAnswer format: List'}
+            return httpx.Response(200, json=reply(message, finish))
+
+        audit = Audit(self.root / "v2/trace.jsonl")
+        client = Client(self.config, audit, httpx.MockTransport(handler))
+        try:
+            result = Agent(self.documents["doc"], client, audit, self.config).run("Which colors?")
+            score(result, {"question": "Which colors?", "answer": '["red", "white"]', "answer_format": "List"}, client)
+        finally:
+            client.close()
+        self.assertEqual(result["execution_status"], "completed")
+        self.assertEqual(result["scoring_route"], "reasoner_analysis_answer")
+        self.assertEqual(result["score"], 1.0)
+
+    def test_truncated_protocol_reply_can_score_without_finishing_as_answerable(self):
+        self.config["reasoner_v2"] = True
+        case, = select_cases(self.config["samples"], "0", 0)
+        output = self.root / "output"
+        run = prepare(output, self.config, [case])
+        actions = iter([tool("read_page", {"pages": [0]}, "read"),
+                        tool("store", {"pages": [0]}, "store"),
+                        tool("call_reasoner", {"scope": "all"}, "reason")])
+        raw = '  {"analysis":"The slot is red", "answer":"red"}  '
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body.get("tools"):
+                return httpx.Response(200, json=reply(next(actions), "tool_calls"))
+            if body["messages"][0]["role"] == "system":
+                return httpx.Response(200, json=reply({"role": "assistant", "content": raw}, "length"))
+            self.assertEqual(body["messages"][1]["content"], f"\n\nQuestion:{case['question']}\nAnalysis:{raw}\n")
+            return httpx.Response(200, json=reply({"role": "assistant", "content":
+                                                 "Extracted answer: red\nAnswer format: Str"}))
+
+        audit = Audit(self.root / "fallback/trace.jsonl")
+        client = Client(self.config, audit, httpx.MockTransport(handler))
+        try:
+            result = Agent(self.documents["doc"], client, audit, self.config).run(case["question"])
+            score(result, case, client)
+        finally:
+            client.close()
+        self.assertEqual(result["execution_status"], "error")
+        self.assertIsNone(result["semantic_status"])
+        self.assertEqual(result["scoring_status"], "scored")
+        self.assertEqual(result["score"], 1.0)
+        events = [json.loads(line) for line in audit.path.read_text().splitlines()]
+        observation = next(e["message"] for e in events if e["event"] == "tool_result" and e["name"] == "call_reasoner")
+        self.assertNotIn("The slot is red", json.dumps(observation))
+        atomic(result_path(output, 0), {**result, "input_fingerprint": run["fingerprint"]})
+        summary = aggregate(output)
+        self.assertEqual(summary["accuracy"], 1.0)
+        self.assertEqual(summary["raw_protocol_fallback"]["accuracy_without_raw_protocol_fallback"], 0.0)
 
 
 class MemoryContracts(Base):
@@ -73,18 +165,19 @@ class MemoryContracts(Base):
         finally:
             client.close()
 
-    def test_reasoner_rejects_empty_memory_and_legacy_page_arguments_without_http(self):
+    def test_reasoner_rejects_empty_memory_and_invalid_scope_arguments_without_http(self):
         memory = self.memory(); memory.read_pages.add(0)
         audit = Audit(self.root / "empty/trace.jsonl")
         client = Client(self.config, audit, httpx.MockTransport(lambda req: self.fail("Invalid call reached model")))
         tools = Tools("question", memory, client, audit, self.config)
         try:
             # Read is insufficient: only store can populate memory.
-            _, result = tools.execute(tool("call_reasoner", {}, "empty")["tool_calls"][0])
+            _, result = tools.execute(tool("call_reasoner", {"scope": "all"}, "empty")["tool_calls"][0])
             self.assertEqual(result["error"]["code"], "empty_evidence")
             self.assertTrue(result["error"]["retryable"])
             memory.store([0])
-            for args in ({"pages": [0]}, {"pages": []}, {"mode": "visual"}):
+            for args in ({}, {"pages": [0]}, {"scope": "selected"}, {"scope": None},
+                         {"scope": ["all"]}, {"scope": "all", "pages": [0]}):
                 _, result = tools.execute(tool("call_reasoner", args, "old_args")["tool_calls"][0])
                 self.assertEqual(result["error"]["code"], "invalid_arguments")
             self.assertEqual(audit.requests["reasoner"], 0)
@@ -123,7 +216,7 @@ class MemoryContracts(Base):
                     message = tool("read_page", {"pages": [0]}, "read")
                 else:
                     message = tool("store", {"pages": [0]}, "store")
-                    message["tool_calls"] += tool("call_reasoner", {}, "reason")["tool_calls"]
+                    message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "reason")["tool_calls"]
                 return httpx.Response(200, json=reply(message, "tool_calls"))
             return httpx.Response(200, json=reply({"role": "assistant", "content":
                                                  '{"status":"answerable","answer":"red"}'}))
@@ -148,13 +241,13 @@ class MemoryContracts(Base):
                     message = tool("store", {"pages": [0]}, "store0")
                 elif turn == 3:
                     message = tool("store", {"pages": [1]}, "unread")
-                    message["tool_calls"] += tool("call_reasoner", {}, "must_skip")["tool_calls"]
+                    message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "must_skip")["tool_calls"]
                 elif turn == 4:
                     self.assertIn("dependency_failed", json.dumps(body))
                     message = tool("read_page", {"pages": [1]}, "read1")
                 else:
                     message = tool("store", {"pages": [1]}, "store1")
-                    message["tool_calls"] += tool("call_reasoner", {}, "reason")["tool_calls"]
+                    message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "reason")["tool_calls"]
                 return httpx.Response(200, json=reply(message, "tool_calls"))
             self.assertIn("page_index=0", json.dumps(body))
             self.assertIn("page_index=1", json.dumps(body))
@@ -177,7 +270,7 @@ class MemoryContracts(Base):
                 if turn == 1:
                     message = tool("read_page", {"pages": [0]}, "read")
                     message["tool_calls"] += tool("store", {"pages": [0]}, "premature")["tool_calls"]
-                    message["tool_calls"] += tool("call_reasoner", {}, "skipped")["tool_calls"]
+                    message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "skipped")["tool_calls"]
                 else:
                     outcomes = [json.loads(m["content"][0]["text"]) for m in body["messages"]
                                 if m["role"] == "tool" and m["tool_call_id"] == "premature"]
@@ -185,7 +278,7 @@ class MemoryContracts(Base):
                     self.assertEqual(outcomes[0]["evidence_pages"], [])
                     self.assertIn("dependency_failed", json.dumps(body))
                     message = tool("store", {"pages": [0]}, "store")
-                    message["tool_calls"] += tool("call_reasoner", {}, "reason")["tool_calls"]
+                    message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "reason")["tool_calls"]
                 return httpx.Response(200, json=reply(message, "tool_calls"))
             return httpx.Response(200, json=reply({"role": "assistant", "content":
                                                  '{"status":"answerable","answer":"red"}'}))
@@ -209,7 +302,7 @@ class MemoryContracts(Base):
                     self.assertEqual(body["tool_choice"], {"type": "function", "function": {"name": "store"}})
                     response = tool("store", {"pages": [0]}, "store")
                 else:
-                    response = tool("call_reasoner", {}, "reason")
+                    response = tool("call_reasoner", {"scope": "all"}, "reason")
                 return httpx.Response(200, json=reply(response))
             self.assertNotIn("LOCATOR_DRAFT", json.dumps(body))
             return httpx.Response(200, json=reply({"role": "assistant", "content":
@@ -227,9 +320,9 @@ class MemoryContracts(Base):
                 n = turn[0]; turn[0] += 1
                 page = question[0]
                 sequence = [("read_page", {"pages": [page]}), ("store", {"pages": [page]}),
-                            ("call_reasoner", {})]
+                            ("call_reasoner", {"scope": "all"})]
                 if page == 1:
-                    sequence.insert(0, ("call_reasoner", {}))
+                    sequence.insert(0, ("call_reasoner", {"scope": "all"}))
                 name, args = sequence[n]
                 return httpx.Response(200, json=reply(tool(name, args, "id" + str(n)), "tool_calls"))
             bodies.append(body)
@@ -259,7 +352,7 @@ class MemoryContracts(Base):
                 else:
                     message = tool("store", {"pages": [0, 1]}, "store")
                     if self.config["max_rounds"] > 2:
-                        message["tool_calls"] += tool("call_reasoner", {}, "reason")["tool_calls"]
+                        message["tool_calls"] += tool("call_reasoner", {"scope": "all"}, "reason")["tool_calls"]
                 return httpx.Response(200, json=reply(message, "tool_calls"))
             body = json.loads(req.content)
             self.assertIn("page_index=0", json.dumps(body))
@@ -320,7 +413,7 @@ class MemoryContracts(Base):
                 if body.get("tools"):
                     turn = sum(m["role"] == "tool" for m in body["messages"])
                     name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                                  ("call_reasoner", {})][turn]
+                                  ("call_reasoner", {"scope": "all"})][turn]
                     message = {"role": "assistant", "content": None, "tool_calls": [
                         {"id": "call" + str(turn), "type": "function",
                          "function": {"name": name, "arguments": json.dumps(args)}}]}

@@ -1,4 +1,4 @@
-"""Serve per-PDF page rankings from a vLLM ColEmbed index on localhost."""
+"""Serve per-PDF ColEmbed page rankings on localhost."""
 
 import argparse
 from collections import OrderedDict
@@ -13,10 +13,26 @@ from threading import Lock
 from agent.documents import doc_key
 from agent.logging import read
 from agent.retrieval import load_index
+from .colembed_reference import NVIDIA_INDEX, NvidiaColEmbed
 from .encode_colembed_pages import ROOT, model_identity
 
 
 DEFAULT_INDEX = ROOT / "output/agent/indexes/nemotron_colembed_vl_4b_v2_vllm"
+
+
+def search_input(request, manifest):
+    if request["index_id"] != manifest["index_id"]:
+        raise ValueError("ColEmbed index ID differs")
+    doc = doc_key(request["doc_id"])
+    query, top_k = request["query"], request["top_k"]
+    pages = manifest["documents"][doc]["pages"]
+    if not isinstance(query, str) or not query.strip() or type(top_k) is not int or not 1 <= top_k <= len(pages):
+        raise ValueError("Search requires a query and top_k within the document page count")
+    return doc, query, top_k
+
+
+def search_result(index_id, ranking, top_k):
+    return {"index_id": index_id, "hits": [{"page": page, "score": score} for page, score in ranking[:top_k]]}
 
 
 class ColEmbedSearch:
@@ -80,14 +96,9 @@ class ColEmbedSearch:
     def search(self, request):
         import torch
 
-        if request["index_id"] != self.index_id:
-            raise ValueError("ColEmbed index ID differs")
-        doc = doc_key(request["doc_id"])
-        query, top_k = request["query"], request["top_k"]
+        doc, query, top_k = search_input(request, self.manifest)
         entry = self.manifest["documents"][doc]
         indices = [page["page_index"] for page in entry["pages"]]
-        if not isinstance(query, str) or not query.strip() or type(top_k) is not int or not 1 <= top_k <= len(indices):
-            raise ValueError("Search requires a query and top_k within the document page count")
         # LLM.encode is synchronous. Share the single engine and index cache across HTTP clients.
         with self.lock, torch.inference_mode():
             vectors = self.page_vectors(doc, entry)
@@ -98,8 +109,21 @@ class ColEmbedSearch:
                 scores.extend(similarities.amax(dim=-1).sum(dim=-1, dtype=torch.float32).tolist())
         if not all(math.isfinite(score) for score in scores):
             raise RuntimeError(f"Non-finite ColEmbed score for {doc}")
-        ranking = sorted(zip(indices, scores), key=lambda pair: (-pair[1], pair[0]))[:top_k]
-        return {"index_id": self.index_id, "hits": [{"page": page, "score": score} for page, score in ranking]}
+        ranking = sorted(zip(indices, scores), key=lambda pair: (-pair[1], pair[0]))
+        return search_result(self.index_id, ranking, top_k)
+
+
+class NvidiaSearch:
+    def __init__(self, ranker):
+        self.ranker = ranker
+        self.index_id = ranker.manifest["index_id"]
+        self.lock = Lock()
+
+    def search(self, request):
+        doc, query, top_k = search_input(request, self.ranker.manifest)
+        with self.lock:
+            ranking, = self.ranker.rank(doc, [query], query_batch_size=1)
+        return search_result(self.index_id, ranking, top_k)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -142,33 +166,45 @@ class Handler(BaseHTTPRequestHandler):
             super().log_request(code, size)
 
 
+def make_ranker(args, index_dir):
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    cache_bytes = int(args.gpu_cache_gib * 2**30)
+    if args.backend == "nvidia":
+        manifest = load_index(index_dir, backend="transformers")
+        return NvidiaSearch(NvidiaColEmbed(index_dir, manifest, cache_bytes=cache_bytes))
+
+    manifest = load_index(index_dir)
+    model_dir = Path(manifest["model"]["path"])
+    if model_identity(model_dir) != manifest["model"] or version("vllm") != manifest["packages"]["vllm"]:
+        raise ValueError("Use the same ColEmbed model and vLLM version that built the index")
+    os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    from vllm import LLM
+
+    engine = LLM(model=str(model_dir), runner="pooling", tensor_parallel_size=1,
+                 trust_remote_code=True, dtype="bfloat16",
+                 max_model_len=manifest["model"]["max_model_len"], max_num_seqs=1,
+                 limit_mm_per_prompt={"image": 0, "video": 0}, mm_processor_cache_gb=0,
+                 gpu_memory_utilization=args.gpu_memory_utilization, enforce_eager=True)
+    return ColEmbedSearch(engine, index_dir, manifest, cache_bytes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index-dir", type=Path, default=DEFAULT_INDEX)
+    parser.add_argument("--backend", choices=("vllm", "nvidia"), default="vllm")
+    parser.add_argument("--index-dir", type=Path, help="Defaults to the selected backend's page index")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.70)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.70, help="vLLM memory fraction")
     parser.add_argument("--gpu-cache-gib", type=float, default=2)
     args = parser.parse_args()
-    index_dir = args.index_dir.resolve()
+    index_dir = (args.index_dir or (NVIDIA_INDEX if args.backend == "nvidia" else DEFAULT_INDEX)).resolve()
     try:
-        manifest = load_index(index_dir)
-        model_dir = Path(manifest["model"]["path"])
-        if model_identity(model_dir) != manifest["model"] or version("vllm") != manifest["packages"]["vllm"]:
-            raise ValueError("Use the same ColEmbed model and vLLM version that built the index")
         if not 0 < args.gpu_memory_utilization < 1 or not 0 <= args.gpu_cache_gib < float("inf"):
             raise ValueError("Invalid GPU memory settings")
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
-        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-        from vllm import LLM
 
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-            engine = LLM(model=str(model_dir), runner="pooling", tensor_parallel_size=1,
-                         trust_remote_code=True, dtype="bfloat16",
-                         max_model_len=manifest["model"]["max_model_len"], max_num_seqs=1,
-                         limit_mm_per_prompt={"image": 0, "video": 0}, mm_processor_cache_gb=0,
-                         gpu_memory_utilization=args.gpu_memory_utilization, enforce_eager=True)
-            server.ranker = ColEmbedSearch(engine, index_dir, manifest, int(args.gpu_cache_gib * 2**30))
-            print(f"Ready on http://127.0.0.1:{args.port}; index {manifest['index_id']}", flush=True)
+            server.ranker = make_ranker(args, index_dir)
+            print(f"Ready on http://127.0.0.1:{args.port}; index {server.ranker.index_id}; "
+                  f"backend {args.backend}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         return

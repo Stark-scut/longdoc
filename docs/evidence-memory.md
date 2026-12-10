@@ -21,19 +21,19 @@ Locator现在用显式store维护证据。检索仅使用原来的OCR/caption文
 | search | query、可选top_k | 搜索OCR和caption，返回页号、分数及摘要 |
 | read_page | pages | 返回所选页面的物理0-based索引和原整页图；不自动入库 |
 | store | pages | 将成功读过的相关页追加到本题memory |
-| call_reasoner | 空对象`{}` | 将memory全部页面交给Reasoner |
+| call_reasoner | 必填固定参数 `{"scope":"all"}` | 将memory全部页面交给Reasoner |
 
 示例，所有索引均为物理0-based：
 
 ```text
 read_page({"pages":[3,8]})
 store({"pages":[3,8]})      → memory=[3,8], version=1
-call_reasoner({})           → Reasoner使用[3,8]，返回insufficient与missing
+call_reasoner({"scope":"all"})           → Reasoner使用[3,8]，返回insufficient与missing
 search({"query":"缺少的事实"})
 read_page({"pages":[12]})
 store({"pages":[12,8]})     → added=[12], already_stored=[8]
                            → memory=[3,8,12], version=2
-call_reasoner({})           → Reasoner使用[3,8,12]
+call_reasoner({"scope":"all"})           → Reasoner使用[3,8,12]
 ```
 
 store的返回包含`added_pages`、`already_stored_pages`、`memory_pages`和`memory_version`。重复存页不会增加version。`store({"pages":[]})`不是清空命令，会返回错误。带mode、remove、replace等额外参数同样被拒绝。
@@ -61,7 +61,7 @@ max_rounds仍计Locator请求轮次，默认15；store是本地工具，不自�
 
 若Locator提前输出普通答案：
 
-- Memory非空：纠正为调用无参数call_reasoner。
+- Memory非空：纠正为调用 call_reasoner({"scope":"all"})。
 - 只有已读页：纠正为store，由Locator选择相关页，不自动替它入库。
 - 尚未读页：继续search/read，再store。
 

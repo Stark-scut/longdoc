@@ -15,7 +15,8 @@ def defaults():
         "blocks": str(data / "stage2_blocks_cache.jsonl"), "images_dir": str(data / "images_1024"),
         "crop_root": str(data / "visual_crops"), "captions": str(data / "crop_captions.jsonl"),
         "model_path": str(ROOT.parent / "models/Qwen3.5-9B"),
-        "max_rounds": 15, "read_page_max": 3, "wall_seconds": 3600,
+        "max_rounds": 15, "read_page_max": 3, "wall_seconds": 3600, "initial_search": False,
+        "locator_thinking_token_budget": None,
         "locator_tool_choice": "required", "max_protocol_corrections": 2,
         "request_attempts": 2, "json_attempts": 2, "seed": 42,
         "max_model_len": 65536, "max_pixels": 1048576, "min_pixels": 1024,
@@ -59,6 +60,8 @@ def validate(config):
             raise ValueError(name + " must be a positive integer")
     if config["locator_tool_choice"] not in {"required", "auto"}:
         raise ValueError("locator_tool_choice must be required or auto")
+    if type(config.get("initial_search", False)) is not bool:
+        raise ValueError("initial_search must be a boolean")
     if type(config["max_protocol_corrections"]) is not int or not 0 <= config["max_protocol_corrections"] <= 4:
         raise ValueError("max_protocol_corrections must be in 0..4")
     if config["wall_seconds"] <= 0 or config["min_pixels"] > config["max_pixels"]:
@@ -69,6 +72,12 @@ def validate(config):
         if (type(spec["max_tokens"]) is not int or spec["max_tokens"] < 1 or
             spec["timeout"] <= 0 or type(spec["thinking"]) is not bool):
             raise ValueError("Invalid role limits for " + role)
+    budget = config.get("locator_thinking_token_budget")
+    locator = config["roles"]["locator"]
+    if budget is not None and (type(budget) is not int or not locator["thinking"] or
+                               not 0 <= budget < locator["max_tokens"]):
+        raise ValueError("locator_thinking_token_budget requires Locator thinking and a nonnegative "
+                         "integer smaller than the Locator max_tokens")
     server = config["server"]
     if not 0 < server["gpu_memory_utilization"] <= 1:
         raise ValueError("gpu_memory_utilization must be in (0,1]")

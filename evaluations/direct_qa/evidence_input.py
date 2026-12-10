@@ -1,4 +1,4 @@
-"""Gold-page OCR/crop inputs, using the same Page.parts renderer as Reasoner."""
+"""Evidence-page OCR/crop inputs, using the same Page.parts renderer as Reasoner."""
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +10,29 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from agent.documents import Page
+from agent.logging import fingerprint
+
+
+def evidence_parts(parts):
+    """Represent the ordered text and image bytes without keeping base64 payloads."""
+    normalized = []
+    for part in parts:
+        if part['type'] == 'text':
+            normalized.append(('text', part['text']))
+            continue
+        if part['type'] != 'image_url':
+            raise ValueError(f"Unexpected evidence part type: {part['type']}")
+        url = part['image_url']['url']
+        source = getattr(url, 'source', None)
+        if source:
+            digest = source['sha256']
+        else:
+            match = re.fullmatch(r'asset://([0-9a-f]{64})\.[^/]+', url)
+            if not match:
+                raise ValueError('Reasoner trace lacks a content-addressed image reference')
+            digest = match[1]
+        normalized.append(('image', digest))
+    return normalized
 
 
 class EvidenceInput:
@@ -74,6 +97,24 @@ class EvidenceInput:
                 if not path.is_file():
                     raise ValueError(f'Selected evidence image disappeared: {path}')
             return [part for path in paths for part in self.pages[path].parts()]
+
+    def verify_replay(self, samples, page_sets):
+        cached = {}
+        checked = 0
+        for sample, paths in zip(samples, page_sets):
+            source = sample.get('reasoner_request')
+            if source is None:
+                continue
+            parts = []
+            for path in paths:
+                if path not in cached:
+                    cached[path] = evidence_parts(self.content((path,)))
+                parts.extend(cached[path])
+            if fingerprint(parts) != source['evidence_sha256']:
+                raise ValueError(f"Evidence differs from the logged Reasoner request for benchmark "
+                                 f"sample {sample['benchmark_sample_index']} (page images, OCR or crops)")
+            checked += 1
+        return checked
 
     def describe(self, paths):
         images = self.image_paths(paths)

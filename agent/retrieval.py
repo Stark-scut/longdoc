@@ -9,14 +9,21 @@ from .client import Failure
 from .logging import fingerprint, read
 
 
-def load_index(directory):
+def load_index(directory, *, backend="vllm"):
     path = Path(directory) / "manifest.json"
     if not path.is_file():
-        raise ValueError(f"Missing ColEmbed index {path}; build the vLLM page index first")
+        raise ValueError(f"Missing ColEmbed index {path}")
     manifest = read(path)
-    if (manifest.get("format") != "colembed-page-index-v1" or not manifest.get("complete") or
-            manifest.get("backend") != "vllm" or manifest.get("pooling_task") != "token_embed"):
-        raise ValueError(f"A complete vLLM token_embed index is required: {path}")
+    if manifest.get("format") != "colembed-page-index-v1" or not manifest.get("complete"):
+        raise ValueError(f"A complete ColEmbed page index is required: {path}")
+    declared_backend = manifest.get("backend")
+    # The original Transformers encoder recorded the attention implementation instead of a backend field.
+    if declared_backend is None and manifest.get("attn_implementation"):
+        declared_backend = "transformers"
+    supported = (declared_backend == "vllm" and manifest.get("pooling_task") == "token_embed" or
+                 declared_backend == "transformers" and manifest.get("attn_implementation"))
+    if not supported or (backend is not None and declared_backend != backend):
+        raise ValueError(f"A complete {backend or 'vLLM or Transformers'} ColEmbed index is required: {path}")
     content = {key: val for key, val in manifest.items() if key not in {"complete", "index_id"}}
     if fingerprint(content) != manifest.get("index_id"):
         raise ValueError(f"ColEmbed index manifest fingerprint differs: {path}")
@@ -24,9 +31,13 @@ def load_index(directory):
 
 
 def verify_index_images(config, inventory):
-    manifest = load_index(config["index_dir"])
+    manifest = load_index(config["index_dir"], backend=None)
     if manifest["index_id"] != config["index_id"]:
         raise ValueError("ColEmbed index ID changed")
+    verify_manifest_images(manifest, inventory)
+
+
+def verify_manifest_images(manifest, inventory):
     for doc, items in inventory.items():
         indexed = manifest["documents"].get(doc, {}).get("pages", [])
         pages = {item["page"]: item["sha256"] for item in items if item["kind"] == "page"}

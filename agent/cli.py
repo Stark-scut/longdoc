@@ -27,14 +27,20 @@ def parser():
         q.add_argument("--extractor-base-url")
         q.add_argument("--extractor-model")
         q.add_argument("--colembed-url", help="ColEmbed page-ranking service URL")
-        q.add_argument("--colembed-index-dir", type=Path, help="Frozen vLLM ColEmbed page index")
+        q.add_argument("--colembed-index-dir", type=Path, help="Frozen vLLM or Transformers ColEmbed page index")
         for name in ("max-rounds", "read-page-max", "max-model-len", "max-pixels", "seed",
                      "locator-max-tokens", "reasoner-max-tokens"):
             q.add_argument("--" + name, type=int)
         q.add_argument("--timeout", type=float)
         q.add_argument("--wall-seconds", type=float)
         q.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
+        q.add_argument("--locator-thinking-token-budget", type=int,
+                       help="Cap Locator reasoning tokens within its existing total output budget")
         q.add_argument("--reasoner-thinking", action=argparse.BooleanOptionalAction, default=None)
+        q.add_argument("--initial-search", action=argparse.BooleanOptionalAction, default=None,
+                       help="Search the original question for up to 10 pages before Locator, consuming one round")
+        q.add_argument("--reasoner-v2", action="store_true",
+                       help="Use the v2 Reasoner prompt, recovery and analysis-aware scoring")
     q = sub.choices["run"]
     q.add_argument("--doc-id", required=True)
     q.add_argument("--question", required=True)
@@ -85,11 +91,13 @@ def configuration(args):
     config = load(args.config)
     if getattr(args, "answerable_only", False):
         config["answerable_only"] = True
+    if args.reasoner_v2:
+        config["reasoner_v2"] = True
     if args.data_dir:
         config = with_data_dir(config, args.data_dir)
     for name in ("samples", "blocks", "images_dir", "crop_root", "captions", "model_path",
                  "max_rounds", "read_page_max", "max_model_len", "max_pixels", "seed",
-                 "wall_seconds"):
+                 "wall_seconds", "initial_search", "locator_thinking_token_budget"):
         value = getattr(args, name, None)
         if value is not None:
             config[name] = str(value) if isinstance(value, Path) else value
@@ -124,7 +132,7 @@ def configuration(args):
             raise ValueError("Pass a valid --colembed-url and --colembed-index-dir together")
         index_dir = args.colembed_index_dir.resolve()
         config["colembed"] = {"url": args.colembed_url.rstrip("/"), "index_dir": str(index_dir),
-                              "index_id": load_index(index_dir)["index_id"]}
+                              "index_id": load_index(index_dir, backend=None)["index_id"]}
     return validate(config)
 
 def main(argv=None):
@@ -136,7 +144,10 @@ def main(argv=None):
         if args.command in {"watch", "merge"}:
             from .evaluation import aggregate
             if args.command == "merge":
-                print(json.dumps(aggregate(args.output_dir, persist=True), ensure_ascii=False, indent=2))
+                from .reporting import write_reports
+                summary = aggregate(args.output_dir, persist=True)
+                write_reports(args.output_dir, summary)
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
                 return 0
             if args.interval <= 0:
                 raise ValueError("interval must be positive")

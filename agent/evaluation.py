@@ -15,7 +15,7 @@ from .documents import Documents, select_cases, validate_images, doc_key
 from .logging import Audit, atomic, read, sha, fingerprint, stamp, add_cost
 from .loop import Agent
 from .retrieval import verify_index_images
-from .scoring import score, metrics
+from .scoring import RAW_PROTOCOL_ROUTE, score, metrics
 
 def result_path(root, index):
     return Path(root) / "samples" / f"sample_{index:04d}" / "result.json"
@@ -97,8 +97,11 @@ def verify(root, run, config=None):
     if (run.get("implementation") != "standalone-agent" or run.get("schema") != 3 or
         run.get("config", {}).get("pipeline") != "locator-evidence-memory"):
         raise ValueError("Output uses a different Agent protocol; use a new directory or the original code branch")
-    if config is not None and config != run["config"]:
-        raise ValueError("Configuration differs from saved run; use its config or a new output directory")
+    if config is not None:
+        compatibility_defaults = {"initial_search": False, "locator_thinking_token_budget": None}
+        saved_config = {**compatibility_defaults, **run["config"]}
+        if {**compatibility_defaults, **config} != saved_config:
+            raise ValueError("Configuration differs from saved run; use its config or a new output directory")
     for name, expected in run["snapshot_files"].items():
         if sha(root / "snapshot" / name) != expected:
             raise ValueError("Frozen run source/input changed: " + name)
@@ -147,6 +150,19 @@ def aggregate(root, stage="all", persist=False):
                "evaluation_complete": counts["scored"] == len(cases),
                "note": "Fixed selected denominator; missing, incomplete and technical failures count as zero.",
                "updated_at": stamp()}
+    if run["config"].get("reasoner_v2"):
+        fallback = [row for row in rows if row.get("scoring_route") == RAW_PROTOCOL_ROUTE]
+        points = sum(row["score"] for row in fallback)
+        summary["raw_protocol_fallback"] = {
+            "attempted": len(fallback),
+            "scored": sum(row.get("scoring_status") == "scored" for row in fallback),
+            "errors": sum(row.get("scoring_status") == "error" for row in fallback),
+            "positive": sum(row["score"] > 0 for row in fallback),
+            "full_score": sum(row["score"] == 1 for row in fallback),
+            "points_recovered": points,
+            "accuracy_without_raw_protocol_fallback": acc - (points / len(cases) if cases else 0),
+        }
+        summary["note"] = "Fixed selected denominator; saved Reasoner protocol failures can earn fallback scores."
     if persist:
         atomic(root / "summary.json", summary)
         atomic(root / "merged.json", rows)
@@ -237,7 +253,7 @@ def worker(root, replica, slot):
                             atomic(path, {**result, "cost": add_cost((old or {}).get("cost"), audit.costs())})
                         if runtime["stage"] != "agent":
                             state["phase"] = "score"; client.deadline = None
-                            for key in ("pred", "extracted_res", "score", "answer_correct", "scoring_error"):
+                            for key in ("pred", "extracted_res", "score", "answer_correct", "scoring_error", "scoring_route"):
                                 result.pop(key, None)
                             try:
                                 audit.context = {"source": "offline_evaluation"}

@@ -183,7 +183,7 @@ class Performance(Base):
             if role == "locator":
                 turn = sum(m["role"] == "tool" for m in body["messages"])
                 name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                              ("call_reasoner", {})][turn]
+                              ("call_reasoner", {"scope": "all"})][turn]
                 return httpx.Response(200, json=reply(tool(name, args, f"call{turn}"), "tool_calls"))
             if role == "reasoner":
                 return httpx.Response(200, json=reply({"role": "assistant", "content":
@@ -227,6 +227,44 @@ class Performance(Base):
         self.assertEqual(self.worker_run(root, cases, [0], self.handler(bodies), "resume"), 0)
         self.assertEqual(len([b for b in bodies if role_of(b) == "locator"]), before)
         self.assertEqual(read(result_path(root, 0))["score"], 1)
+
+    def test_finished_eval_writes_official_categories_and_trace_coverage(self):
+        root = self.root / "reports"
+        config = self.root / "config.json"
+        atomic(config, self.config)
+        cases = select_cases(self.config["samples"], "0,1")
+        cases[0].update(evidence_pages="[1, 2]", evidence_sources="['Chart']", doc_type="Guidebook")
+        prepare(root, self.config, cases)
+        self.assertEqual(self.worker_run(root, cases, [0, 1], self.handler([]), "run"), 0)
+
+        # The first question searches two pages over two calls but only reads one.
+        trace = Path(read(result_path(root, 0))["agent_trace"])
+        start, remaining = trace.read_text().split("\n", 1)
+        searches = [json.dumps({"event": "tool_result", "name": "search",
+                                "outcome": {"ok": True, "result": [{"page": page}]}})
+                    for page in (0, 1)]
+        trace.write_text("\n".join([start, *searches, remaining]))
+
+        # Keep a stale score to verify that settled extraction errors contribute zero.
+        path = result_path(root, 1)
+        atomic(path, {**read(path), "scoring_status": "error"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["eval", "--no-serve", "--config", str(config), "--output-dir", str(root)]), 0)
+
+        official = (root / "merged.txt").read_text()
+        self.assertIn("Overall Acc: 0.5 | Question Number: 2", official)
+        self.assertIn("Single-page | Accuracy: 0.0 | Question Number: 1", official)
+        self.assertIn("Cross-page | Accuracy: 1.0 | Question Number: 1", official)
+        self.assertIn("Evidence Sources: Chart | Accuracy: 1.0 | Question Number: 1", official)
+        self.assertIn("Document Type: Guidebook | Accuracy: 1.0 | Question Number: 1", official)
+        coverage = read(root / "evidence_coverage.json")["overall"]
+        expected = {"valid": 2, "searched_all": 1, "read_all": 1, "searched_and_read_all": 0,
+                    "stored_all": 1, "requested_all": 1, "full_score": 0}
+        self.assertEqual({k: coverage[k] for k in expected}, expected)
+        markdown = (root / "evidence_coverage.md").read_text()
+        self.assertIn("| `search` 搜全标注页 | 1 | 50.00% | 1 / 2 = 50.00% |", markdown)
+        self.assertIn("| `read_page` 读全标注页 | 1 | 50.00% | 0 / 1 = 0.00% |", markdown)
+        self.assertIn("| 带全标注页请求 Reasoner | 1 | 50.00% | 1 / 1 = 100.00% |", markdown)
 
     def test_dry_run_reports_plan_and_new_settings_without_writes(self):
         path = self.root / "config.json"; atomic(path, self.config)

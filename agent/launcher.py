@@ -19,6 +19,7 @@ from tqdm import tqdm
 from .documents import select_cases, doc_key
 from .evaluation import prepare, verify, aggregate, needs_work, result_path
 from .logging import atomic, read, stamp
+from .reporting import write_reports
 from .retrieval import check_service
 from .scheduling import DocumentQueue, partition_documents
 
@@ -181,8 +182,8 @@ def launch(args, config):
         raise ValueError("Outputs must be outside the agent source directory")
     if args.limit < 0 or args.ready_timeout <= 0:
         raise ValueError("limit must be nonnegative and ready-timeout positive")
-    if args.concurrency_per_gpu < 1 or args.concurrency_per_gpu > 16:
-        raise ValueError("concurrency per replica must be in 1..16")
+    if args.concurrency_per_gpu < 1:
+        raise ValueError("concurrency per replica must be positive")
     if args.document_window < 1:
         raise ValueError("document-window must be positive")
     if args.max_num_seqs is not None and args.max_num_seqs < args.concurrency_per_gpu:
@@ -238,6 +239,7 @@ def launch(args, config):
             args.stage, args.retry_failed)]
         if not pending:
             summary = aggregate(root, args.stage, True)
+            write_reports(root, summary, stage=args.stage)
             print(json.dumps(summary, ensure_ascii=False, indent=2)); return 0
         if args.stage != "score" and config.get("colembed"):
             check_service(config["colembed"])
@@ -362,4 +364,6 @@ def launch(args, config):
               f"ACC={summary['accuracy']:.2%} F1={summary['f1']:.2%}", flush=True)
         if failure:
             raise RuntimeError(failure)
+        if not interrupted and not cleanup_errors:
+            write_reports(root, summary, stage=args.stage)
         return 130 if interrupted else 1 if cleanup_errors else 0

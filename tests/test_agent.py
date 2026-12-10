@@ -73,7 +73,7 @@ class Fixture:
                 if role == "locator":
                     step = sum(m["role"] == "tool" for m in body["messages"])
                     name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                                  ("call_reasoner", {})][min(step, 2)]
+                                  ("call_reasoner", {"scope": "all"})][min(step, 2)]
                     self.send(200, reply(tool(name, args, "call_" + str(step)), "tool_calls"))
                 elif role == "reasoner":
                     self.send(200, reply({"role": "assistant", "content": '{"status":"answerable","answer":"red"}'}))
@@ -139,7 +139,7 @@ class Contracts(Base):
             if role == "locator":
                 count = sum(m["role"] == "tool" for m in body["messages"])
                 name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                              ("call_reasoner", {})][count]
+                              ("call_reasoner", {"scope": "all"})][count]
                 return httpx.Response(200, json=reply(tool(name, args, "id" + str(count)), "tool_calls"))
             self.assertEqual(role, "reasoner")
             return httpx.Response(200, json=reply({"role": "assistant", "content": '{"status":"answerable","answer":"red"}'}))
@@ -181,7 +181,7 @@ class Contracts(Base):
             if role_of(body) == "locator":
                 count = sum(m["role"] == "tool" for m in body["messages"])
                 name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                              ("call_reasoner", {})][count]
+                              ("call_reasoner", {"scope": "all"})][count]
                 return httpx.Response(200, json=reply(tool(name, args, "id" + str(count)), "tool_calls"))
             return httpx.Response(200, json=reply({"role": "assistant", "content": '{"status":"answerable","answer":["2005","2006"]}'}))
         result, audit = self.run_agent(handler)
@@ -274,7 +274,7 @@ class Contracts(Base):
             if role_of(body) == "locator":
                 count = sum(m["role"] == "tool" for m in body["messages"])
                 name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                              ("call_reasoner", {})][count]
+                              ("call_reasoner", {"scope": "all"})][count]
                 message = tool(name, args, "id" + str(count))
                 if count == 2:
                     message["tool_calls"].extend(tool("search", {"query": "extra"}, "skip")["tool_calls"])
@@ -375,8 +375,8 @@ finally:
             if role == "locator":
                 step = sum(m["role"] == "tool" for m in body["messages"])
                 name, args = [("read_page", {"pages": [0]}), ("store", {"pages": [0]}),
-                              ("call_reasoner", {}), ("read_page", {"pages": [1]}),
-                              ("store", {"pages": [1]}), ("call_reasoner", {})][step]
+                              ("call_reasoner", {"scope": "all"}), ("read_page", {"pages": [1]}),
+                              ("store", {"pages": [1]}), ("call_reasoner", {"scope": "all"})][step]
                 return httpx.Response(200, json=reply(tool(name, args, "id"+str(step)), "tool_calls"))
             self.assertEqual(role, "reasoner"); reasoner_calls.append(body)
             result = {"status":"insufficient","missing":[{"missing_claim":"Need detail page","search_hint":"details"}]} if len(reasoner_calls)==1 else {"status":"answerable","answer":"white"}
@@ -406,7 +406,7 @@ finally:
             if role=="locator":
                 step=sum(m["role"]=="tool" for m in body["messages"])
                 name,args=[("store",{"pages":[0]}),("read_page",{"pages":[0]}),
-                           ("store",{"pages":[0]}),("call_reasoner",{})][step]
+                           ("store",{"pages":[0]}),("call_reasoner",{"scope": "all"})][step]
                 return httpx.Response(200,json=reply(tool(name,args,"id"+str(step)),"tool_calls"))
             return httpx.Response(200,json=reply({"role":"assistant","content":'{"status":"answerable","answer":"red"}'}))
         result,audit=self.run_agent(handler)
@@ -415,15 +415,16 @@ finally:
         second=[body for role,body in calls if role=="locator"][1]
         self.assertIn("invalid_evidence_pages",json.dumps(second))
 
-    def test_schema_has_store_and_argument_free_reasoner(self):
+    def test_schema_has_store_and_required_reasoner_scope(self):
         from agent.tools import schemas
         from agent.config import ROLES
         definitions={s["function"]["name"]:s["function"] for s in schemas(3)}
         self.assertEqual(set(definitions),{"search","read_page","store","call_reasoner"})
         self.assertEqual(definitions["store"]["parameters"]["required"],["pages"])
-        self.assertEqual(definitions["call_reasoner"]["parameters"]["required"],[])
-        self.assertEqual(definitions["call_reasoner"]["parameters"]["properties"],{})
-        self.assertFalse(definitions["call_reasoner"]["parameters"]["additionalProperties"])
+        self.assertEqual(definitions["call_reasoner"]["parameters"], {
+            "type": "object", "properties": {"scope": {"type": "string", "enum": ["all"]}},
+            "required": ["scope"], "additionalProperties": False,
+        })
         self.assertNotIn("selector",ROLES)
         self.assertFalse((ROOT/"agent/selector.py").exists())
         self.assertFalse((ROOT/"agent/prompts/selector.txt").exists())
@@ -456,7 +457,7 @@ finally:
                     return httpx.Response(200, json=reply({"role":"assistant","content":"WRONG_LOCATOR_DRAFT"}))
                 self.assertEqual(body["tool_choice"], {"type":"function","function":{"name":"call_reasoner"}})
                 # vLLM named tool calls may legitimately have finish_reason=stop.
-                return httpx.Response(200, json=reply(tool("call_reasoner", {}, "reason"), "stop"))
+                return httpx.Response(200, json=reply(tool("call_reasoner", {"scope": "all"}, "reason"), "stop"))
             self.assertEqual(role, "reasoner")
             self.assertNotIn("WRONG_LOCATOR_DRAFT", json.dumps(body))
             self.assertIn("OCR_SENTINEL", json.dumps(body))
@@ -523,7 +524,7 @@ finally:
                     return httpx.Response(200,json=reply(tool("read_page",{"pages":[0]},"read"),"tool_calls"))
                 if turn==3:
                     return httpx.Response(200,json=reply(tool("store",{"pages":[0]},"store"),"tool_calls"))
-                return httpx.Response(200,json=reply(tool("call_reasoner",{},"reason"),"tool_calls"))
+                return httpx.Response(200,json=reply(tool("call_reasoner",{"scope": "all"},"reason"),"tool_calls"))
             return httpx.Response(200,json=reply({"role":"assistant","content":'{"status":"answerable","answer":"red"}'}))
         result,audit=self.run_agent(handler)
         self.assertEqual(result["stop_reason"],"reasoner_answerable")

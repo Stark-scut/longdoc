@@ -6,13 +6,13 @@
 
 ```text
 Locator → search / read_page → store(pages=[...]) → Evidence memory
-Locator → call_reasoner({}) → Reasoner读取全部memory页面 → answerable / insufficient
+Locator → call_reasoner({"scope":"all"}) → Reasoner读取全部memory页面 → answerable / insufficient
 ```
 
 - read_page(pages=[3,8])：成功返回的 tool 消息只含两页的页号和整页图，保持原图；没有标题、OCR、crop或包含它们的JSON。
 - Locator通过store(pages=[3,8])把已读且相关的页存入本题独立的memory；read_page不会自动入库。
 - store默认追加、去重；不提供remove、clear、replace。重复存页不改变memory版本，新增页才增加版本。
-- call_reasoner({})无参数，Reasoner从本次调用的memory快照获取全部已存页的整页图、OCR和可用crop。读取memory不改变其中的页面。
+- call_reasoner({"scope":"all"})要求固定的 scope 参数。Reasoner从本次调用的memory快照获取全部已存页的整页图、OCR和可用crop。读取memory不改变其中的页面。
 - Reasoner报告insufficient时保留已有证据，Locator继续search/read/store后再次调用。
 - 空列表、未读页、非法页号不能store；空memory不能推理，均返回可纠正错误，不调用Reasoner模型。
 - search只在OCR/caption上进行文本检索并返回简短摘要；本轮没有视觉/混合检索。
@@ -31,7 +31,7 @@ Locator默认使用tool_choice=required。提示词大纲末尾再次明确其�
 若服务仍返回普通文本，该内容保存为locator_non_tool_responses，不直接作为raw_answer。
 
 在原max_rounds和wall_seconds预算内，最多发出max_protocol_corrections次明确的控制器纠正（默认2次）：
-memory非空时，下一次Locator请求指定无参数call_reasoner；
+memory非空时，下一次Locator请求指定 call_reasoner 并要求传入 {"scope":"all"}；
 仅有已读页时，指定store，具体存哪些页仍由Locator选择；
 没有已读页时，先要求继续取证。框架不代选、不自动store，不直接拿Locator答案判分。
 Reasoner请求只包含原问题与memory页面的真实证据，不把Locator草稿作为答案提示。
@@ -130,6 +130,22 @@ MM processor cache是服务端CPU缓存，与这里的图像编码缓存、GPU K
 每次运行保存run_config.json、runtime.json、summary.json、merged.json、progress.json、
 snapshot/agent完整代码、snapshot/inputs题集/OCR/caption/图像哈希、
 server*/server.log、workers日志与心跳、samples逐题结果及attempt日志。
+
+评分阶段结束后，`merged.txt` 按 MMLongBench-Doc 官方格式列出总体、单双页、证据来源和文档类型分数。
+`evidence_coverage.md` 和 `evidence_coverage.json` 根据冻结题集和 Agent 日志统计搜全、读全、存全、带全标注页请求 Reasoner 和最终满分。
+搜全按每题所有成功 `search` 返回页的并集计算。读全行的上阶段通过率是搜全题中也读全的比例。
+已完成的 Agent 评测可用 `python -m agent merge --output-dir <实验目录>` 补生成这些报告。
+
+`--initial-search` 或配置中的 `"initial_search": true` 会在第一次 Locator 请求前用原题检索最多 10 页。
+这次 `search` 占一个逻辑轮次，结果随原题作为单独的文本部分发送给 Locator。默认关闭，`--no-initial-search` 可覆盖配置。
+初始调用以 `source=controller_initial_search` 记录在 `tool_result`，查询参数在 `arguments` 中，无需连接 `llm_response` 或 `tool_call_id`。
+覆盖报告同时记录首次成功搜索搜全和 Controller 首搜搜全。开启新消融实验时使用独立输出目录。
+
+`--locator-thinking-token-budget 2048` 或配置中的 `"locator_thinking_token_budget": 2048` 可限制 Locator 的思考 token。
+预算要求 Locator 开启 thinking，取值为小于 Locator `max_tokens` 的非负整数。默认 `null`，请求不发送该字段。
+vLLM 0.24.0 需要启用 reasoning parser 并使用 V1 model runner，当前 Agent 启动器已配置 `--reasoning-parser qwen3`。
+运行预算实验时可显式设置 `VLLM_USE_V2_MODEL_RUNNER=0`。预算实验使用独立输出目录，逐题日志的 `llm_request.body` 会记录实际发送的预算。
+
 默认--asset-mode reference：assets/只保存按图像哈希命名的小JSON，包含原图绝对路径、大小和SHA256，不另存完整图片；
 LLM请求仍发送相同原图内容。回放会校验原图，源图移动、删除或内容变化后不能直接回放。
 需要搬运日志时使用--asset-mode copy保存图片副本。无来源路径的外部data URL也会保留副本，以免丢失回放数据。
