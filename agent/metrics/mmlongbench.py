@@ -145,6 +145,8 @@ def eval_score(gt, pred, answer_type):
         print(len(gt), len(pred))
         if len(gt)!=len(pred):
             score = 0.0
+        elif not gt:
+            score = 1.0  # Both lists are empty, so they match.
         else:
             gt = sorted([get_clean_string(a) for a in gt])
             pred = sorted([get_clean_string(a) for a in pred])

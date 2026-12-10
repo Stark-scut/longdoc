@@ -1,13 +1,12 @@
 """Append-only native assistant/tool session, with explicit terminal outcomes."""
 import copy
-from pathlib import Path
 import time
 from .client import Failure, completed
+from .config import locator_prompt_path
 from .evidence import EvidenceMemory
 from .status import append_status, format_status
 from .tools import INITIAL_SEARCH_SOURCE, Tools, schemas
 
-PROMPT = (Path(__file__).parent / "prompts/locator.txt").read_text()
 ROUTING_REMINDER = (
     "\n\nEND OF OUTLINE. Protocol: you are the Locator, not the final answerer. "
     "Your next response must call a tool. When the evidence is ready, "
@@ -52,6 +51,7 @@ class Agent:
         self.document, self.client, self.audit, self.config = document, client, audit, config
 
     def run(self, question):
+        prompt = locator_prompt_path(self.config.get("locator_prompt", "locator.txt")).read_text(encoding="utf-8")
         evidence = EvidenceMemory(self.document)
         tools = Tools(question, evidence, self.client, self.audit, self.config)
         rounds, first_errors = 0, []
@@ -69,7 +69,7 @@ class Agent:
                 reminder += "\n\nThe controller's initial search failed. Continue using the available tools."
                 first_errors = [{"tool": "search", **outcome["error"]}]
         initial_status = format_status(evidence, tools, self.config, rounds, first_errors)
-        messages = [{"role": "system", "content": PROMPT + "\nDocument outline:\n" + self.document.outline() + reminder
+        messages = [{"role": "system", "content": prompt + "\nDocument outline:\n" + self.document.outline() + reminder
                      + "\n\n" + initial_status},
                     {"role": "user", "content": user_content}]
         status, stop, error = "incomplete", "max_rounds", None

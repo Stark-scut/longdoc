@@ -7,6 +7,7 @@ import httpx
 
 from agent.cli import configuration, parser
 from agent.client import Client, Failure
+from agent.config import locator_prompt_path
 from agent.documents import select_cases
 from agent.evaluation import prepare, verify
 from agent.logging import Audit, atomic, read
@@ -16,6 +17,32 @@ from test_agent import Base, reply, tool
 
 
 class ThinkingBudgetContracts(Base):
+    def test_selected_locator_prompt_is_sent_and_frozen(self):
+        cli = parser()
+        self.assertEqual(configuration(cli.parse_args(["eval"]))["locator_prompt"], "locator.txt")
+        name = "locator_v2.txt"
+        self.config["locator_prompt"] = configuration(cli.parse_args(["eval", "--locator-prompt", name]))["locator_prompt"]
+        self.config["max_rounds"] = 1
+        selected = locator_prompt_path(name).read_text(encoding="utf-8")
+
+        def handler(request):
+            prompt = json.loads(request.content)["messages"][0]["content"]
+            self.assertTrue(prompt.startswith(selected + "\nDocument outline:\n"))
+            self.assertIn("<agent_status>", prompt)
+            return httpx.Response(200, json=reply(tool("search", {"query": "test"}, "call"), "tool_calls"))
+
+        result, audit = self.run_agent(handler)
+        self.assertEqual(result["stop_reason"], "max_rounds")
+        self.assertEqual(audit.requests["locator"], 1)
+
+        output = self.root / "locator_v2"
+        frozen = prepare(output, self.config, select_cases(self.config["samples"], "0"))
+        self.assertEqual(frozen["config"]["locator_prompt"], name)
+        self.assertEqual((output / "snapshot/agent/prompts" / name).read_text(encoding="utf-8"), selected)
+        for invalid in ("../reasoner.txt", "missing_locator.txt"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                configuration(cli.parse_args(["eval", "--locator-prompt", invalid]))
+
     def test_cli_config_and_validation(self):
         p = parser()
         budget = "locator_thinking_token_budget"
@@ -85,6 +112,7 @@ class ThinkingBudgetContracts(Base):
         cases = select_cases(self.config["samples"], "0")
         legacy = dict(self.config)
         legacy.pop("locator_thinking_token_budget")
+        legacy.pop("locator_prompt", None)
         old_dir = self.root / "old"
         old = prepare(old_dir, legacy, cases)
         verify(old_dir, old, self.config)

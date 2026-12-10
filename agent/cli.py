@@ -34,6 +34,7 @@ def parser():
         q.add_argument("--timeout", type=float)
         q.add_argument("--wall-seconds", type=float)
         q.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
+        q.add_argument("--locator-prompt", help="Locator prompt filename in agent/prompts")
         q.add_argument("--locator-thinking-token-budget", type=int,
                        help="Cap Locator reasoning tokens within its existing total output budget")
         q.add_argument("--reasoner-thinking", action=argparse.BooleanOptionalAction, default=None)
@@ -97,7 +98,7 @@ def configuration(args):
         config = with_data_dir(config, args.data_dir)
     for name in ("samples", "blocks", "images_dir", "crop_root", "captions", "model_path",
                  "max_rounds", "read_page_max", "max_model_len", "max_pixels", "seed",
-                 "wall_seconds", "initial_search", "locator_thinking_token_budget"):
+                 "wall_seconds", "initial_search", "locator_prompt", "locator_thinking_token_budget"):
         value = getattr(args, name, None)
         if value is not None:
             config[name] = str(value) if isinstance(value, Path) else value

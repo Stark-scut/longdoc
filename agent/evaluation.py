@@ -98,7 +98,8 @@ def verify(root, run, config=None):
         run.get("config", {}).get("pipeline") != "locator-evidence-memory"):
         raise ValueError("Output uses a different Agent protocol; use a new directory or the original code branch")
     if config is not None:
-        compatibility_defaults = {"initial_search": False, "locator_thinking_token_budget": None}
+        compatibility_defaults = {"initial_search": False, "locator_prompt": "locator.txt",
+                                  "locator_thinking_token_budget": None}
         saved_config = {**compatibility_defaults, **run["config"]}
         if {**compatibility_defaults, **config} != saved_config:
             raise ValueError("Configuration differs from saved run; use its config or a new output directory")

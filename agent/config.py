@@ -7,6 +7,14 @@ from pathlib import Path
 ROOT = next((p for p in Path(__file__).resolve().parents if (p / ".gitignore").is_file()), Path.cwd())
 ROLES = ("locator", "reasoner", "extractor")
 
+def locator_prompt_path(name):
+    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".txt"):
+        raise ValueError("locator_prompt must be a .txt filename in agent/prompts")
+    path = Path(__file__).parent / "prompts" / name
+    if not path.is_file():
+        raise ValueError("Locator prompt not found: " + str(path))
+    return path
+
 def defaults():
     data = ROOT / "aaai_commit_20260803/aaai_commit/data/mmlongbench"
     return {
@@ -16,7 +24,7 @@ def defaults():
         "crop_root": str(data / "visual_crops"), "captions": str(data / "crop_captions.jsonl"),
         "model_path": str(ROOT.parent / "models/Qwen3.5-9B"),
         "max_rounds": 15, "read_page_max": 3, "wall_seconds": 3600, "initial_search": False,
-        "locator_thinking_token_budget": None,
+        "locator_prompt": "locator.txt", "locator_thinking_token_budget": None,
         "locator_tool_choice": "required", "max_protocol_corrections": 2,
         "request_attempts": 2, "json_attempts": 2, "seed": 42,
         "max_model_len": 65536, "max_pixels": 1048576, "min_pixels": 1024,
@@ -60,6 +68,7 @@ def validate(config):
             raise ValueError(name + " must be a positive integer")
     if config["locator_tool_choice"] not in {"required", "auto"}:
         raise ValueError("locator_tool_choice must be required or auto")
+    locator_prompt_path(config.get("locator_prompt", "locator.txt"))
     if type(config.get("initial_search", False)) is not bool:
         raise ValueError("initial_search must be a boolean")
     if type(config["max_protocol_corrections"]) is not int or not 0 <= config["max_protocol_corrections"] <= 4:

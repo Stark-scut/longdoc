@@ -17,11 +17,28 @@ from agent.logging import Audit
 from agent.logging import atomic, read
 from agent.loop import Agent, validate_history
 from agent.reasoner import reason
-from agent.scoring import score
+from agent.scoring import score, score_extraction
 from agent.tools import Tools
 
 
 class ReasonerV2Contracts(Base):
+    def test_scoring_empty_lists(self):
+        audit = Audit(self.root / "empty_list.jsonl")
+        for gold, prediction, expected in (
+            ("[]", "[]", 1.0),
+            ([], "[]", 1.0),
+            ("[]", '["red"]', 0.0),
+            ('["red"]', "[]", 0.0),
+            ("[]", "Not answerable", 0.0),
+        ):
+            with self.subTest(gold=gold, prediction=prediction):
+                result = {}
+                score_extraction(result, {"answer": gold, "answer_format": "List"},
+                                 f"Extracted answer: {prediction}\nAnswer format: List", audit,
+                                 require_answer_format=True)
+                self.assertEqual(result["scoring_status"], "scored")
+                self.assertEqual(result["score"], expected)
+
     def test_insufficient_keeps_memory_and_list_uses_analysis_for_extraction(self):
         self.config["reasoner_v2"] = True
         actions = iter([tool("read_page", {"pages": [0]}, "read0"),
