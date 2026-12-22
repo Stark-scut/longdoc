@@ -18,13 +18,18 @@ def load_reference_index(index_dir, inventory):
 
 
 class NvidiaColEmbed:
-    def __init__(self, index_dir, manifest, *, cache_bytes=0):
+    def __init__(self, index_dir, manifest, *, cache_bytes=0, model_dir=None):
         import torch
         from transformers import AutoModel
 
-        model_dir = Path(manifest["model"]["path"])
+        expected = manifest["model"]
+        if model_dir is None:
+            model_dir = Path(expected["path"])
+        else:
+            model_dir = Path(model_dir).resolve()
+            expected = {**expected, "path": str(model_dir)}
         identity = model_identity(model_dir)
-        if any(identity[key] != value for key, value in manifest["model"].items()):
+        if any(identity[key] != value for key, value in expected.items()):
             raise ValueError(f"Model differs from the Transformers page index: {model_dir}")
         if not torch.cuda.is_available():
             raise ValueError("NVIDIA ColEmbed requires a visible CUDA GPU")

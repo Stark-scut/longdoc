@@ -1,5 +1,35 @@
 # Qwen3.5-9B：MMLongBench-Doc 全文页图直接评测
 
+## DocScope 598 的两份最终 checkpoint 自动评测
+
+本次固定读取 2026-12-18 的 LoRA D2 正式训练和两份相同的 Full 启动计划。只有训练总结校验通过、全局步数为 296 的模型才会进入评测。Full 重复启动时，抢锁失败的任务会列在 `failed_runs`，不会挡住成功的任务。LoRA 会额外核对最终 adapter 的 SHA-256。不会使用短测、早期模型或未写完的权重。
+
+在 cn5 检查检索隧道。如果服务尚未启动，可在 cn5 用仓库中的 SSH 脚本连接 cn7，示例选用 cn7 的 GPU 5，按实际空闲卡调整。按 Ctrl+B 再按 D 退出 tmux，保留会话。
+
+```bash
+cd /media/data5/leizh/longdoc/longdoc
+tmux new -s docscope_retrieval 'bash evaluations/agent/start_cn7_colembed.sh 5'
+```
+
+在 cn5 另一个终端检查 `curl -fsS http://127.0.0.1:28405/health`。应返回与 C8192 一致的 MMLongBench 页面索引，ID 以 `93564516` 开头。检索服务和转发需保持到两次 Agent 评测都完成。
+
+```bash
+cd /media/data5/leizh/longdoc/longdoc
+bash evaluations/direct_qa/run_grpo_598.sh
+cat output/docscope_grpo_598/eval_296/summary.json
+```
+
+启动器自带 nohup 和目录锁，默认等两份训练完成后并行评测。训练等待上限 36 小时。可选 `--as-ready` 让任一模型通过后先评它自己的两项，`--dry-run` 只做离线检查。若某份训练失败，只跳过相应模型。每组卡会在启动前检查占用情况。Agent 额外等待检索服务，最长约 1 小时。某个评测失败不会中止其他评测。队列退出后重新执行同一命令可从现有样本恢复。
+
+| 任务 | cn5 GPU | 评测 |
+|---|---|---|
+| lora_gold | 0、1 | 838 道金标准证据题，单卡并发 48 |
+| lora_agent | 2、3 | 859 道 C8192 题，GPU 2 用原模型定位与抽取，GPU 3 跑训练后的 Reasoner，并发 24 |
+| full_gold | 4、5 | 同样的 838 题，单卡并发 48 |
+| full_agent | 6、7 | 同样的 859 题，GPU 6 用原模型定位与抽取，GPU 7 跑训练后的 Reasoner，并发 24 |
+
+Gold 评测先用训练后的模型回答，再用原始 Qwen3.5-9B 抽取。两项评测都沿用 v5c 和 Extract v3。共享的 CPU 合并 LoRA 权重缓存在 `output/docscope_grpo_598/eval_296/lora/model`，约占 19 GB。Full 使用已保存权重的符号链接。队列目录下的 `launcher.log`、`<任务名>.log` 和 `summary.json` 记录启动、进度和结果路径。Gold 结果在 `output/mmlongbench/docscope_grpo_598_*296_v5c_extract_v3/`，Agent 结果在 `output/agent/docscope_grpo_598_*296_c8192_cn7_c24/`。Agent 以固定 859 题为分母，跑完包含未答和失败的题，需同时查看 `scored`、`errors` 和 `scoring_errors`。
+
 ## 仅证据页 + OCR + crop 的 e2e 对照实验
 
 新入口 `run_gold_evidence_ocr_crops.py` 对应原入口

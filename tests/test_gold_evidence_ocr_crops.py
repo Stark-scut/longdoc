@@ -6,16 +6,21 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
 from PIL import Image
 
 DIRECT = Path(__file__).resolve().parents[1] / 'evaluations/direct_qa'
 sys.path.insert(0, str(DIRECT))
 import run_answerable
 import run_replicas
+from run_gold_agent_reasoner import compare
 from evidence_input import EvidenceInput
+from agent import reasoner, scoring
+from agent_reasoner_eval import Client
 
 evaluation = run_replicas.evaluation
 
@@ -110,6 +115,128 @@ class GoldEvidenceInputs(unittest.TestCase):
         self.assertEqual(sum(p['type'] == 'image_url' for p in content), 2)
         self.assertNotIn('ONLY_PAGE', json.dumps(content))
         self.assertIn('Page 3:', json.dumps(content))
+
+    def run_agent_reasoner(self, *replies, extra_args=()):
+        responses = iter(replies)
+        bodies = []
+
+        def mock_model(request):
+            bodies.append(json.loads(request.content))
+            text = next(responses)
+            return httpx.Response(200, json={"choices": [
+                {"message": {"content": text}, "finish_reason": "stop"}]})
+
+        def client(config, audit):
+            return Client(config, audit, transport=httpx.MockTransport(mock_model))
+
+        with (patch("agent_reasoner_eval.Client", side_effect=client),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            code = evaluation.main([*self.args(), "--agent-reasoner-v2", *extra_args])
+        return code, bodies, json.loads(self.output.read_text())[0]
+
+    def test_agent_reasoner_shares_gold_input_and_resumes_at_extraction(self):
+        provider = EvidenceInput([self.paths], self.blocks, self.crops.parent)
+        answer = '{"analysis":"The figure is red.","status":"answerable","answer":"red"}'
+        code, bodies, row = self.run_agent_reasoner(answer, "missing response fields")
+        self.assertEqual(code, 1)
+        generation, extraction = bodies
+        self.assertEqual(generation["messages"], [
+            {"role": "system", "content": reasoner.V2_PROMPT.read_text()},
+            {"role": "user", "content": [{"type": "text", "text": "Question: " + self.case["question"]},
+                                         *provider.content(self.paths)]},
+        ])
+        self.assertEqual(extraction["messages"], evaluation.extraction_messages(
+            self.case["question"], "The figure is red.\n\nred", scoring.EXTRACT_PROMPT))
+        self.assertEqual(row["reasoner_parse_route"], "strict_json")
+        self.assertEqual(row["scoring_status"], "error")
+        self.assertTrue(Path(row["reasoner_trace"]).is_file())
+        code, bodies, row = self.run_agent_reasoner("Extracted answer: red\nAnswer format: String")
+        self.assertEqual(code, 0)
+        self.assertEqual(bodies, [extraction])
+        self.assertEqual(row["score"], 1)
+
+    def test_agent_reasoner_insufficient_and_protocol_fallback_use_agent_routes(self):
+        code, bodies, row = self.run_agent_reasoner(
+            '{"analysis":"No figure.","status":"insufficient","missing":["Figure color"]}')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(row["status"], "not_answered")
+        self.assertEqual(row["reasoner_outcome"], "insufficient")
+        self.assertEqual(self.run_agent_reasoner()[1], [])
+        self.output = self.root / "fallback.json"
+        code, bodies, row = self.run_agent_reasoner("The color is red.",
+                                                    "Extracted answer: red\nAnswer format: String")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(row["reasoner_outcome"], "protocol_fallback")
+        self.assertEqual(row["scoring_route"], "reasoner_plain_text")
+        self.assertEqual(row["score"], 1)
+
+    def test_alternative_reasoner_prompt_changes_only_system_message(self):
+        replies = ('{"analysis":"The figure is red.","status":"answerable","answer":"red"}',
+                   "Extracted answer: red\nAnswer format: String")
+        code, original, _ = self.run_agent_reasoner(*replies)
+        self.assertEqual(code, 0)
+        self.output = self.root / "alternative.json"
+        prompt = self.root / "reasoner_v3.txt"
+        prompt.write_text("Use the alternative Reasoner prompt.\n")
+        code, alternative, _ = self.run_agent_reasoner(*replies, extra_args=("--reasoner-prompt", str(prompt)))
+        self.assertEqual(code, 0)
+        self.assertEqual(alternative[0]["messages"][0], {"role": "system", "content": prompt.read_text()})
+        original[0]["messages"][0] = alternative[0]["messages"][0]
+        self.assertEqual(alternative, original)
+        meta = json.loads(self.output.with_suffix(".meta.json").read_text())
+        self.assertEqual(meta["generation"]["agent_reasoner_protocol"]["reasoner_prompt"]["path"], str(prompt))
+
+    def test_candidate_prompt_matches_replay_and_resumes(self):
+        prompts = DIRECT.parents[1] / "agent/prompts"
+        extract = prompts / "extract_v3.txt"
+        for version, reply, candidate, support in (
+            ("a", '{"analysis":"Color","status":"answerable","answer":"red"}', "red", "Color"),
+            ("b", '{"analysis":"Colors","status":"answerable","answer":["red","blue"]}',
+             '["red", "blue"]', "Colors"),
+            ("c", "The color is red.", "NONE", "The color is red."),
+        ):
+            self.output = self.root / f"v4{version}.json"
+            prompt = prompts / f"reasoner_v4{version}.txt"
+            flags = ("--reasoner-prompt", str(prompt), "--candidate-prompt", str(extract))
+            code, bodies, row = self.run_agent_reasoner(
+                reply, "Extracted answer: red\nAnswer format: String", extra_args=flags)
+            self.assertEqual(code, 0)
+            self.assertEqual(bodies[0]["messages"][0]["content"], prompt.read_text())
+            self.assertEqual(bodies[1]["messages"], [{"role": "user", "content": (
+                f"{extract.read_text().rstrip()}\n\nQuestion: {self.case['question']}\n"
+                f"Candidate_answer: {candidate}\nSupporting_analysis: {support}")}])
+            self.assertEqual(row["scoring_route"], "candidate_first")
+            self.assertEqual(row["score"], 1)
+            self.assertEqual(self.run_agent_reasoner(extra_args=flags)[1], [])
+
+    def test_pending_only_run_has_no_score_or_paired_delta(self):
+        pending = {**self.case, "_sample_index": 0, "benchmark_sample_index": 5, "status": "pending"}
+        baseline = {**pending, "status": "complete", "score": 1, "pred": "red",
+                    "generation_input": {"page_indices": [0, 2]}}
+        output = self.root / "merged.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            evaluation.save_json(output, [pending])
+            evaluation.report([pending], output)
+            compare(self.root, {0: baseline})
+        summary = json.loads(output.with_suffix(".summary.json").read_text())
+        comparison = json.loads((self.root / "comparison.json").read_text())
+        self.assertIsNone(summary["accuracy_percent"])
+        self.assertIsNone(comparison["agent_reasoner"]["accuracy"])
+        self.assertEqual(comparison["score_changes"], {})
+        self.assertIn("未评测", output.with_suffix(".txt").read_text())
+
+        scored_zero = {**pending, "status": "complete", "score": 0.0, "pred": "blue"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            evaluation.save_json(output, [scored_zero])
+            evaluation.report([scored_zero], output)
+            compare(self.root, {0: baseline})
+        summary = json.loads(output.with_suffix(".summary.json").read_text())
+        comparison = json.loads((self.root / "comparison.json").read_text())
+        self.assertEqual(summary["accuracy_percent"], 0.0)
+        self.assertEqual(comparison["agent_reasoner"]["accuracy"], 0.0)
+        self.assertEqual(comparison["score_changes"], {"down": 1})
 
     def test_thinking_budget_saves_reasoning_for_empty_answer_and_retry(self):
         args = self.args() + ['--enable-thinking', '--thinking-token-budget', '6144']
@@ -285,6 +412,36 @@ class GoldEvidenceInputs(unittest.TestCase):
         self.assertEqual(len(bodies), 2)
         self.assertIn('ONLY_PAGE_1_OCR', json.dumps(bodies[0]))
 
+    def test_same_document_allows_48_in_flight_without_pdf_scheduling(self):
+        prompts = DIRECT.parents[1] / "agent/prompts"
+        self.input.write_text(json.dumps([dict(self.case, question=f"Color {i}?") for i in range(48)]))
+        # Hold every generation response until all questions have reached the mock endpoint.
+        barrier = threading.Barrier(48, timeout=20)
+
+        def mock_model(request):
+            messages = json.loads(request.content)["messages"]
+            if messages[0]["role"] == "system":
+                barrier.wait()
+                text = '{"analysis":"Color","status":"answerable","answer":"red"}'
+            else:
+                text = "Extracted answer: red\nAnswer format: String"
+            return httpx.Response(200, json={"choices": [
+                {"message": {"content": text}, "finish_reason": "stop"}]})
+
+        def client(config, audit):
+            config = dict(config, request_attempts=1)
+            return Client(config, audit, transport=httpx.MockTransport(mock_model))
+
+        with (patch("agent_reasoner_eval.Client", side_effect=client),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            code = evaluation.main([*self.args(), "--agent-reasoner-v2",
+                                    "--reasoner-prompt", str(prompts / "reasoner_v5a.txt"),
+                                    "--candidate-prompt", str(prompts / "extract_v3.txt"),
+                                    "--shard-strategy", "document", "--no-document-scheduling",
+                                    "--no-document-warmup", "--concurrency", "48"])
+        self.assertEqual(code, 0)
+        self.assertEqual([r["score"] for r in json.loads(self.output.read_text())], [1] * 48)
+
     def test_replica_dry_run_forwards_mode_to_every_worker(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -297,6 +454,23 @@ class GoldEvidenceInputs(unittest.TestCase):
             self.assertEqual(out.getvalue().count(flag), 2)
         self.assertIn('4 张图片', out.getvalue())
         self.assertFalse((self.root / 'replicas').exists())
+
+    def test_doclens_sampler_defaults_to_native_and_respects_override(self):
+        flag = 'VLLM_USE_FLASHINFER_SAMPLER'
+        for override in (None, '1'):
+            out = io.StringIO()
+            with self.subTest(override=override), patch.dict(run_replicas.os.environ), contextlib.redirect_stdout(out):
+                run_replicas.os.environ.pop(flag, None)
+                if override is not None:
+                    run_replicas.os.environ[flag] = override
+                code = run_replicas.main([
+                    '--input', str(self.input), '--images-dir', str(self.images.parent),
+                    '--model-path', str(self.model), '--output-dir', str(self.root / 'doclens'),
+                    '--gpu-ids', '5,6', '--no-truncate-long-documents', '--evidence-ocr-crops',
+                    '--doclens-input', '--blocks', str(self.blocks), '--crop-root', str(self.crops.parent),
+                    '--dry-run'])
+                self.assertEqual(code, 0)
+                self.assertEqual(out.getvalue().splitlines().count(f"{flag}={override or '0'}"), 2)
 
     def test_answerable_runner_selects_gold_and_forwards_agent_assets(self):
         agent = self.root / 'agent'

@@ -1,11 +1,15 @@
 """Append-only native assistant/tool session, with explicit terminal outcomes."""
 import copy
+import json
 import time
+from uuid import uuid4
 from .client import Failure, completed
 from .config import locator_prompt_path
 from .evidence import EvidenceMemory
 from .status import append_status, format_status
-from .tools import INITIAL_SEARCH_SOURCE, Tools, schemas
+from .tools import INITIAL_SEARCH_SOURCE, REASONER_ARGUMENTS, Tools, locator_actions, schemas
+
+FINAL_REASONER_SOURCE = "controller_final_reasoner"
 
 ROUTING_REMINDER = (
     "\n\nEND OF OUTLINE. Protocol: you are the Locator, not the final answerer. "
@@ -72,22 +76,59 @@ class Agent:
         messages = [{"role": "system", "content": prompt + "\nDocument outline:\n" + self.document.outline() + reminder
                      + "\n\n" + initial_status},
                     {"role": "user", "content": user_content}]
-        status, stop, error = "incomplete", "max_rounds", None
-        corrections, correction_rounds = 0, 0
-        locator_drafts = []
-        next_choice, correcting_next = None, False
         self.client.deadline = (budget_started if budget_started is not None else time.monotonic()) + self.config["wall_seconds"]
-        for rounds in range(rounds + 1, self.config["max_rounds"] + 1):
-            correcting = correcting_next
+        return self.continue_session(messages, tools, rounds)
+
+    def continue_session(self, messages, tools, rounds, *, corrections=0, correction_rounds=0,
+                         locator_drafts=None, next_choice=None, correcting_next=False):
+        """Continue from an observed non-terminal decision boundary."""
+        evidence = tools.evidence
+        status, stop, error = "incomplete", "max_rounds", None
+        controller_fallback_calls = 0
+        locator_drafts = [] if locator_drafts is None else locator_drafts
+        limit = self.config["max_rounds"]
+        for rounds in range(rounds + 1, limit + 1):
+            controller_final = self.config.get("controller_final_reasoner", False) and rounds == limit
+            correcting = correcting_next and not controller_final
             correcting_next = False
             active_choice, next_choice = next_choice, None
             correction_rounds += int(correcting)
-            self.audit.context = {"round": rounds, "source": "controller_correction" if correcting else "model"}
+            source = "controller_correction" if correcting else "model"
+            if controller_final:
+                source = FINAL_REASONER_SOURCE
+            self.audit.context = {"round": rounds, "source": source}
             try:
                 validate_history(messages)
-                response = self.client.complete("locator", messages, schemas(self.config["read_page_max"]),
-                                                tool_choice=active_choice)
-                assistant = assistant_message(completed(response)["message"])
+                allowed = None
+                if controller_final:
+                    last_reason = tools.last_reason or {}
+                    if not evidence.pages or last_reason.get("evidence_version") == evidence.version:
+                        reason = "empty_evidence" if not evidence.pages else "evidence_already_reviewed"
+                        self.audit.emit("controller_fallback_skipped", reason=reason,
+                                        evidence_version=evidence.version)
+                        break
+                    call = {"id": "call_" + uuid4().hex, "type": "function",
+                            "function": {"name": "call_reasoner", "arguments": json.dumps(REASONER_ARGUMENTS)}}
+                    assistant = {"role": "assistant", "content": None, "tool_calls": [call]}
+                    controller_fallback_calls += 1
+                else:
+                    available = schemas(self.config["read_page_max"])
+                    allowed = locator_actions(self.config, evidence, rounds)
+                    if allowed is not None:
+                        if not allowed:
+                            self.audit.emit("locator_skipped", reason="no_successful_read")
+                            continue
+                        available = [spec for spec in available if spec["function"]["name"] in allowed]
+                        for spec in available:
+                            fn = spec["function"]
+                            if fn["name"] == "store":
+                                fn["parameters"]["properties"]["pages"]["items"]["enum"] = sorted(evidence.read_pages)
+                        if len(allowed) == 1:
+                            active_choice = {"type": "function", "function": {"name": allowed[0]}}
+                        elif active_choice is None:
+                            active_choice = "required"
+                    response = self.client.complete("locator", messages, available, tool_choice=active_choice)
+                    assistant = assistant_message(completed(response)["message"])
                 calls = assistant.get("tool_calls") or []
                 if not isinstance(calls, list) or len(calls) > 32:
                     raise Failure("invalid_tool_calls", "Expected at most 32 tool calls")
@@ -98,7 +139,7 @@ class Agent:
                     locator_drafts.append({"round": rounds, "content": assistant.get("content"),
                                            "finish_reason": completed(response).get("finish_reason")})
                     if (corrections < self.config["max_protocol_corrections"] and
-                        rounds < self.config["max_rounds"]):
+                        rounds < limit):
                         corrections += 1
                         read_pages = sorted(evidence.read_pages)
                         if evidence.pages:
@@ -122,6 +163,8 @@ class Agent:
                                 "Use search/read_page to obtain evidence, store relevant pages, then call call_reasoner with {\"scope\":\"all\"}. "
                                 "A plain-text answer cannot finish this session.")
                         correction = {"role": "user", "content": instruction}
+                        if self.config.get("late_store_round") and limit - 3 <= rounds < limit - 1:
+                            append_status(correction, format_status(evidence, tools, self.config, rounds))
                         messages.append(correction)
                         correcting_next = True
                         self.audit.emit("protocol_correction", source="controller",
@@ -149,7 +192,8 @@ class Agent:
                         self.audit.emit("tool_result", name=call["function"]["name"],
                                         tool_call_id=call["id"], outcome=outcome, message=observation)
                     else:
-                        observation, outcome = tools.execute(call, observed_read_pages=observed_read_pages)
+                        observation, outcome = tools.execute(call, observed_read_pages=observed_read_pages,
+                                                             allowed=allowed)
                         batch_failed = not outcome["ok"]
                         if not outcome["ok"] and not outcome["error"]["retryable"]:
                             fatal = outcome["error"]
@@ -157,7 +201,7 @@ class Agent:
                     if not outcome["ok"]:
                         batch_errors.append({"tool": call["function"]["name"], **outcome["error"]})
                     messages.append(observation)
-                terminal = bool(fatal or answered or rounds == self.config["max_rounds"])
+                terminal = bool(fatal or answered or rounds == limit)
                 agent_status = format_status(evidence, tools, self.config, rounds, batch_errors, terminal=terminal)
                 append_status(messages[-1], agent_status)
                 self.audit.emit("agent_status", tool_call_id=messages[-1]["tool_call_id"],
@@ -186,7 +230,7 @@ class Agent:
                                       "mode": "append-only"},
                   "read_pages": sorted(evidence.read_pages), "tool_calls": tools.count,
                   "tool_counts": dict(tools.counts),
-                  "controller_fallback_calls": 0,
+                  "controller_fallback_calls": controller_fallback_calls,
                   "protocol_corrections": corrections, "protocol_correction_rounds": correction_rounds,
                   "locator_non_tool_responses": locator_drafts,
                   "finalized_by": "reasoner" if status == "completed" else None,

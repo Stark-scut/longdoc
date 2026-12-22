@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from agent.documents import Page
-from agent.logging import fingerprint
+from agent.logging import fingerprint, image_part
 
 
 def evidence_parts(parts):
@@ -36,7 +36,8 @@ def evidence_parts(parts):
 
 
 class EvidenceInput:
-    def __init__(self, page_sets, blocks, crop_root):
+    def __init__(self, page_sets, blocks, crop_root, *, doclens=False):
+        self.doclens = doclens
         self.blocks_path = Path(blocks).resolve()
         self.crop_root = Path(crop_root).resolve()
         if not self.crop_root.is_dir():
@@ -81,6 +82,13 @@ class EvidenceInput:
                          'blocks_sha256': digest.hexdigest(), 'crop_root': str(self.crop_root),
                          'image_inventory_sha256': hashlib.sha256(json.dumps(inventory).encode()).hexdigest()}
 
+        if doclens:
+            self.metadata["mode"] = "gold-doclens-paddle-blocks-v1"
+
+    def doclens_parts(self, paths, encode):
+        from doclens_input import from_page, page_parts
+        return page_parts((from_page(self.pages[path]) for path in paths), encode)
+
     def image_paths(self, paths):
         images = []
         for path in paths:
@@ -96,6 +104,8 @@ class EvidenceInput:
             for path in self.image_paths(paths):
                 if not path.is_file():
                     raise ValueError(f'Selected evidence image disappeared: {path}')
+            if self.doclens:
+                return self.doclens_parts(paths, image_part)
             return [part for path in paths for part in self.pages[path].parts()]
 
     def verify_replay(self, samples, page_sets):
@@ -124,6 +134,9 @@ class EvidenceInput:
                 'images': [str(p.resolve()) for p in images]}
 
     def text_bytes(self, paths):
+        if self.doclens:
+            return sum(len(part["text"].encode()) for part in
+                       self.doclens_parts(paths, lambda _: None) if part)
         return sum(len(f"page_index={self.pages[p].index} block_id={b.get('block_id')} "
                        f"label={b.get('label', 'text')}\n{b.get('content') or ''}".encode('utf-8'))
                    for p in paths for b in self.pages[p].blocks)

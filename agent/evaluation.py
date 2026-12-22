@@ -99,7 +99,7 @@ def verify(root, run, config=None):
         raise ValueError("Output uses a different Agent protocol; use a new directory or the original code branch")
     if config is not None:
         compatibility_defaults = {"initial_search": False, "locator_prompt": "locator.txt",
-                                  "locator_thinking_token_budget": None}
+                                  "locator_thinking_token_budget": None, "controller_final_reasoner": False}
         saved_config = {**compatibility_defaults, **run["config"]}
         if {**compatibility_defaults, **config} != saved_config:
             raise ValueError("Configuration differs from saved run; use its config or a new output directory")
@@ -151,7 +151,7 @@ def aggregate(root, stage="all", persist=False):
                "evaluation_complete": counts["scored"] == len(cases),
                "note": "Fixed selected denominator; missing, incomplete and technical failures count as zero.",
                "updated_at": stamp()}
-    if run["config"].get("reasoner_v2"):
+    if run["config"].get("reasoner_v2") or run["config"].get("reasoner_v5c"):
         fallback = [row for row in rows if row.get("scoring_route") == RAW_PROTOCOL_ROUTE]
         points = sum(row["score"] for row in fallback)
         summary["raw_protocol_fallback"] = {
@@ -164,6 +164,15 @@ def aggregate(root, stage="all", persist=False):
             "accuracy_without_raw_protocol_fallback": acc - (points / len(cases) if cases else 0),
         }
         summary["note"] = "Fixed selected denominator; saved Reasoner protocol failures can earn fallback scores."
+    if run["config"].get("controller_final_reasoner"):
+        fallback = [row for row in rows if row.get("controller_fallback_calls", 0)]
+        summary["controller_final_reasoner"] = {
+            "attempted": len(fallback),
+            "answered": sum(row.get("execution_status") == "completed" for row in fallback),
+            "scored": sum(row.get("scoring_status") == "scored" for row in fallback),
+            "full_score": sum(row["score"] == 1 for row in fallback),
+            "points": sum(row["score"] for row in fallback),
+        }
     if persist:
         atomic(root / "summary.json", summary)
         atomic(root / "merged.json", rows)
@@ -243,7 +252,12 @@ def worker(root, replica, slot):
                                         if sha(item["path"]) != item["sha256"]:
                                             raise Failure("input_asset_changed", item["path"])
                                     verified.add(doc_id)
-                                result = Agent(documents[case["doc_id"]], client, audit, config).run(case["question"])
+                                agent = Agent(documents[case["doc_id"]], client, audit, config)
+                                if config.get("baseline_prefix"):
+                                    from .replay_prefix import replay_session
+                                    result = replay_session(agent, case["question"], index)
+                                else:
+                                    result = agent.run(case["question"])
                             except Exception as exc:
                                 failure = exc if isinstance(exc, Failure) else Failure("input_or_agent_error", str(exc))
                                 result = {"execution_status": "error", "stop_reason": failure.code,

@@ -129,7 +129,7 @@ def run_document_pipeline(records, pool, generate, extract, *, concurrency,
                     cold_running -= 1
                     state["warming"] = False
                     state["ready"] = bool(row.get("response"))
-                if row.get("response") and extract is not None:
+                if row.get("response") and row.get("status") != "not_answered" and extract is not None:
                     extraction_queue.append(row)
                 else:
                     completed(row)

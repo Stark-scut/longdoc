@@ -24,6 +24,7 @@ def defaults():
         "crop_root": str(data / "visual_crops"), "captions": str(data / "crop_captions.jsonl"),
         "model_path": str(ROOT.parent / "models/Qwen3.5-9B"),
         "max_rounds": 15, "read_page_max": 3, "wall_seconds": 3600, "initial_search": False,
+        "controller_final_reasoner": False,
         "locator_prompt": "locator.txt", "locator_thinking_token_budget": None,
         "locator_tool_choice": "required", "max_protocol_corrections": 2,
         "request_attempts": 2, "json_attempts": 2, "seed": 42,
@@ -71,6 +72,20 @@ def validate(config):
     locator_prompt_path(config.get("locator_prompt", "locator.txt"))
     if type(config.get("initial_search", False)) is not bool:
         raise ValueError("initial_search must be a boolean")
+    if type(config.get("controller_final_reasoner", False)) is not bool:
+        raise ValueError("controller_final_reasoner must be a boolean")
+    if type(config.get("late_store_round", False)) is not bool:
+        raise ValueError("late_store_round must be a boolean")
+    if config.get("late_store_round") and (
+            not config["controller_final_reasoner"] or not config.get("initial_search")
+            or config["max_rounds"] != 15 or config.get("reserve_store_round")
+            or config.get("show_unread_candidates")):
+        raise ValueError("--late-store-round requires initial search, 15 rounds and final controller, without A/B flags")
+    if config.get("reserve_store_round") and (not config.get("controller_final_reasoner") or
+                                               config["max_rounds"] < 3 + int(config.get("initial_search", False))):
+        raise ValueError("--reserve-store-round requires --controller-final-reasoner and room to read, store and reason")
+    if config.get("controller_final_reasoner") and config.get("initial_search") and config["max_rounds"] == 1:
+        raise ValueError("Initial search and the controller's final Reasoner each require a round")
     if type(config["max_protocol_corrections"]) is not int or not 0 <= config["max_protocol_corrections"] <= 4:
         raise ValueError("max_protocol_corrections must be in 0..4")
     if config["wall_seconds"] <= 0 or config["min_pixels"] > config["max_pixels"]:

@@ -93,7 +93,7 @@ def evidence_inputs(args, samples, page_sets):
     if any(sample.get('input_page_indices') is None for sample in samples):
         raise ValueError('OCR/crop mode requires explicit input_page_indices for every question; use the gold-evidence runner')
     from evidence_input import EvidenceInput
-    return EvidenceInput(page_sets, args.blocks, args.crop_root)
+    return EvidenceInput(page_sets, args.blocks, args.crop_root, doclens=getattr(args, "doclens_input", False))
 
 
 def input_image_info(paths, evidence=None, max_pixels=None):
@@ -199,6 +199,10 @@ def evidence_generation_messages(question, evidence, instruction=INSTRUCTION):
 
 def generation_messages(paths, question, evidence=None):
     if evidence is not None:
+        if getattr(evidence, "doclens", False):
+            from doclens_input import messages
+            parts = _page_content_cache.get(("doclens", paths), lambda key: evidence.content(key[1]))
+            return messages(parts, question, INSTRUCTION)
         return evidence_generation_messages(question, _page_content_cache.get(paths, evidence.content))
     return [{"role": "user", "content": page_content(paths) +
              [{"type": "text", "text": "Question: " + question}]}]
@@ -328,33 +332,46 @@ def report(records, output):
     # 未完成和接口失败按 0 分计入总体分母，同时单独报告覆盖率，避免虚高。
     rows = [{**s, "score": s.get("score", 0.0),
              "pred": s.get("pred", "Failed to answer")} for s in records]
-    acc, f1 = scorer.eval_acc_and_f1(rows)
     complete = sum(s.get("status") == "complete" for s in records)
     errors = sum(s.get("status") == "error" for s in records)
+    not_answered = sum(s.get("status") == "not_answered" for s in records)
+    settled = complete + errors + not_answered
+    acc, f1 = scorer.eval_acc_and_f1(rows) if settled else (None, None)
     summary = {
         "total": len(records), "complete": complete, "errors": errors,
-        "pending": len(records) - complete - errors,
+        "pending": len(records) - settled,
         "accuracy_with_incomplete_as_zero": acc, "f1_with_incomplete_as_zero": f1,
-        "accuracy_percent": 100 * acc, "f1_percent": 100 * f1,
-        "evaluation_complete": complete == len(records),
+        "accuracy_percent": 100 * acc if acc is not None else None,
+        "f1_percent": 100 * f1 if f1 is not None else None,
+        "evaluation_complete": bool(records) and complete == len(records),
         "truncated_inputs": sum(bool(s.get("input_truncation", {}).get("applied")) for s in records),
         "truncated_answers": sum(s.get("generation", {}).get("finish_reason") == "length"
                                  for s in records),
     }
+    if not_answered:
+        summary["not_answered"] = not_answered
     save_json(output.with_suffix(".summary.json"), summary)
+    report_path = output.with_suffix(".txt")
+    if not settled:
+        message = f"未评测。{len(records)} 题待完成，暂无可用 ACC / F1。"
+        report_path.write_text(message + "\n", encoding="utf-8")
+        print(message, flush=True)
+        return
     report_rows = copy.deepcopy(rows)
     for row in report_rows:
         for field in ("evidence_pages", "evidence_sources"):
             if not isinstance(row[field], str):
                 row[field] = repr(row[field])
-    report_path = output.with_suffix(".txt")
     scorer.show_results(report_rows, show_path=str(report_path))
     report_path.write_text(
-        f"Coverage: {complete}/{len(records)} complete; {errors} errors. "
+        f"Coverage: {complete}/{len(records)} complete; {errors} errors"
+        + (f"; {not_answered} not answered. " if not_answered else ". ") +
         "Incomplete/error samples count as zero.\n" + report_path.read_text(), encoding="utf-8",
     )
     print(f"完成 {complete}/{len(records)}，失败 {errors}；ACC={acc:.4f}，F1={f1:.4f}")
-    if complete != len(records):
+    if settled == len(records) and not_answered and not errors:
+        print(f"评测已结束。{not_answered} 题未作答，计 0 分。")
+    elif complete != len(records):
         print("这是未完成的评测：失败和未完成题目按 0 分计入；重跑相同命令可以继续。")
 
 
@@ -362,8 +379,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=ROOT / "data/mmlongbench/samples.json")
     parser.add_argument("--images-dir", type=Path, default=ROOT / "data/mmlongbench/images_1024")
+    parser.add_argument("--doclens-input", action="store_true",
+                        help="Group each gold page as screenshot, Markdown and crops")
     parser.add_argument("--evidence-ocr-crops", action="store_true",
                         help="For explicit evidence pages, append OCR blocks and available crops using Reasoner's renderer")
+    parser.add_argument("--agent-reasoner-v2", action="store_true",
+                        help="Run the Agent Reasoner and short-answer scoring on the selected evidence")
+    parser.add_argument("--candidate-prompt", type=Path, help="Candidate-first extraction prompt for Agent Reasoner")
+    parser.add_argument("--reasoner-prompt", type=Path, help="Replace the system prompt in Agent Reasoner mode")
     parser.add_argument("--blocks", type=Path)
     parser.add_argument("--crop-root", type=Path)
     parser.add_argument("--output", type=Path,
@@ -412,14 +435,28 @@ def main(argv=None):
     add_thinking_budget_argument(parser)
     parser.add_argument("--dry-run", action="store_true", help="仅检查题目和所有页图，不调用 API、不写结果。")
     args = parser.parse_args(argv)
+    if args.candidate_prompt:
+        if not args.agent_reasoner_v2:
+            parser.error("--candidate-prompt requires --agent-reasoner-v2")
+        args.candidate_prompt = args.candidate_prompt.resolve()
+    if args.reasoner_prompt and not args.agent_reasoner_v2:
+        parser.error("--reasoner-prompt requires --agent-reasoner-v2")
     generation_sampling = parse_answer_sampling(parser, args)
     validate_thinking_budget(parser, args.thinking_token_budget, args.enable_thinking, args.max_tokens)
+    if args.doclens_input and (not args.evidence_ocr_crops or args.agent_reasoner_v2):
+        parser.error("--doclens-input requires direct OCR/crop evaluation")
+    if args.agent_reasoner_v2 and (not args.evidence_ocr_crops or not args.native_resolution or
+                                  args.stage != "all" or args.enable_thinking or
+                                  generation_sampling != {"temperature": 0.0} or args.extract_temperature != 0):
+        parser.error("Agent Reasoner v2 requires native OCR/crop evidence, stage all, and greedy no-thinking.")
     if args.output is None:
         filename = "qwen35_direct.json" if args.enable_thinking else "qwen35_direct_no_thinking.json"
         if args.native_resolution:
             filename = filename.replace(".json", "_native.json")
         if args.evidence_ocr_crops:
             filename = filename.replace(".json", "_gold_ocr_crops.json")
+        if args.agent_reasoner_v2:
+            filename = filename.replace(".json", "_agent_reasoner_v2.json")
         if args.thinking_token_budget is not None:
             filename = filename.replace(".json", f"_budget{args.thinking_token_budget}.json")
         if args.num_shards > 1:
@@ -472,7 +509,8 @@ def main(argv=None):
         print(f"回答服务：{args.model} @ {args.base_url}；thinking={args.enable_thinking}；"
               f"每图 max_pixels={args.max_pixels}。服务端需允许至少 {max(map(len, image_sets))} 张图片。")
         if evidence:
-            print('输入模式：证据整页图 + 仅这些页的OCR和可用crop；沿用原e2e提示词。')
+            mode = "Agent Reasoner v2" if args.agent_reasoner_v2 else "原 e2e 提示词"
+            print(f"输入模式：证据整页图 + 仅这些页的OCR和可用crop，使用{mode}。")
         print("不发送标准答案；" +
               ("超长输入仅保留可容纳的整页前缀。" if args.truncate_long_documents else "保留选定页图，超限记失败。"))
         if args.num_shards > 1:
@@ -517,6 +555,16 @@ def main(argv=None):
                          "temperature": args.extract_temperature, "seed": args.seed,
                          "batch_invariant": args.batch_invariant,
                          "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if args.agent_reasoner_v2:
+        from agent_reasoner_eval import configuration as reasoner_configuration, evaluate as evaluate_reasoner, protocol
+        reasoner_config = reasoner_configuration(args)
+        prompt_path = args.reasoner_prompt.resolve() if args.reasoner_prompt else None
+        reasoner_protocol = protocol(prompt_path, args.candidate_prompt)
+        candidate_prompt = args.candidate_prompt.read_text(encoding="utf-8") if args.candidate_prompt else None
+        reasoner_prompt = prompt_path.read_text(encoding="utf-8") if prompt_path else None
+        generation_config["instruction"] = "Agent Reasoner v2"
+        generation_config["agent_reasoner_protocol"] = reasoner_protocol
+        extraction_config["prompt_sha256"] = reasoner_protocol["candidate_first" if candidate_prompt else "extract.txt"]
     metadata_path = args.output.with_suffix(".meta.json")
     metadata = {"input_sha256": hashlib.sha256(input_bytes).hexdigest(),
                 "generation": generation_config, "extraction": None}
@@ -592,7 +640,7 @@ def main(argv=None):
             # 线程在各自副本中处理；更新共享结果和写文件必须在同一把锁内完成。
             with io_lock:
                 original.update(sample)
-                for field in ("error", "score", "pred"):
+                for field in ("error", "score", "pred", "response", "reasoner_parse_route", "reasoner_failure_code"):
                     if field not in sample:
                         original.pop(field, None)
                 save_json(args.output, records)
@@ -600,6 +648,12 @@ def main(argv=None):
         try:
             sample.pop("error", None)
             sample.pop("score", None)
+            if args.agent_reasoner_v2:
+                paths = select_input_pages(page_paths(args.images_dir, sample["doc_id"]), sample)
+                evaluate_reasoner(sample, args, reasoner_config, evidence, paths, commit,
+                                  extract=not generation_only and not stopping.is_set(), prompt=reasoner_prompt,
+                                  candidate_prompt=candidate_prompt)
+                return
             if not sample.get("response"):
                 all_paths = select_input_pages(page_paths(args.images_dir, sample["doc_id"]), sample)
                 paths = all_paths
@@ -674,7 +728,7 @@ def main(argv=None):
             session.close()
             commit()
 
-    todo = [s for s in records if s.get("status") != "complete"
+    todo = [s for s in records if s.get("status") not in {"complete", "not_answered"}
             and not (args.stage == "score" and not s.get("response"))
             and not (args.stage == "predict" and s.get("response"))]
     print(f"本次待处理 {len(todo)} 题，客户端并发={args.concurrency}。")
@@ -749,7 +803,7 @@ def main(argv=None):
     print(f"结果：{args.output}")
     if args.stage == "predict":
         return int(any(not s.get("response") for s in records))
-    return int(any(s.get("status") != "complete" for s in records))
+    return int(any(s.get("status") not in {"complete", "not_answered"} for s in records))
 
 
 if __name__ == "__main__":

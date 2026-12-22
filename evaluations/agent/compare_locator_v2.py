@@ -46,6 +46,10 @@ def write_comparison(output):
         "Round limit reached", "Reached Reasoner", "Pending",
     ))
     lines.append(f"| Scoring errors | — | {summary['scoring_errors']} |")
+    if fallback := summary.get("controller_final_reasoner"):
+        lines.extend(f"| Final-round controller Reasoner {label} | — | {fallback[key]} |"
+                     for key, label in (("attempted", "calls"), ("answered", "answers"),
+                                        ("scored", "scored"), ("full_score", "full score")))
     report = output / "comparison.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Locator v2 ACC {acc:.2%} vs. {REFERENCE_ACC:.2%}; comparison saved to {report}", flush=True)

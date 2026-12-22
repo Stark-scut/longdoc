@@ -126,6 +126,11 @@ class NvidiaSearch:
         return search_result(self.index_id, ranking, top_k)
 
 
+class ColEmbedServer(ThreadingHTTPServer):
+    # Four Agent replicas can submit 96 initial searches at nearly the same time.
+    request_queue_size = 128
+
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self, status, value):
         raw = json.dumps(value, allow_nan=False).encode()
@@ -171,7 +176,7 @@ def make_ranker(args, index_dir):
     cache_bytes = int(args.gpu_cache_gib * 2**30)
     if args.backend == "nvidia":
         manifest = load_index(index_dir, backend="transformers")
-        return NvidiaSearch(NvidiaColEmbed(index_dir, manifest, cache_bytes=cache_bytes))
+        return NvidiaSearch(NvidiaColEmbed(index_dir, manifest, cache_bytes=cache_bytes, model_dir=args.model_dir))
 
     manifest = load_index(index_dir)
     model_dir = Path(manifest["model"]["path"])
@@ -192,16 +197,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("vllm", "nvidia"), default="vllm")
     parser.add_argument("--index-dir", type=Path, help="Defaults to the selected backend's page index")
+    parser.add_argument("--model-dir", type=Path, help="Override the NVIDIA model directory saved in the index")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.70, help="vLLM memory fraction")
     parser.add_argument("--gpu-cache-gib", type=float, default=2)
     args = parser.parse_args()
+    if args.model_dir is not None and args.backend != "nvidia":
+        parser.error("--model-dir requires --backend nvidia")
     index_dir = (args.index_dir or (NVIDIA_INDEX if args.backend == "nvidia" else DEFAULT_INDEX)).resolve()
     try:
         if not 0 < args.gpu_memory_utilization < 1 or not 0 <= args.gpu_cache_gib < float("inf"):
             raise ValueError("Invalid GPU memory settings")
 
-        with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        with ColEmbedServer(("127.0.0.1", args.port), Handler) as server:
             server.ranker = make_ranker(args, index_dir)
             print(f"Ready on http://127.0.0.1:{args.port}; index {server.ranker.index_id}; "
                   f"backend {args.backend}", flush=True)

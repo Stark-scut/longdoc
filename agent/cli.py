@@ -40,7 +40,18 @@ def parser():
         q.add_argument("--reasoner-thinking", action=argparse.BooleanOptionalAction, default=None)
         q.add_argument("--initial-search", action=argparse.BooleanOptionalAction, default=None,
                        help="Search the original question for up to 10 pages before Locator, consuming one round")
-        q.add_argument("--reasoner-v2", action="store_true",
+        q.add_argument("--controller-final-reasoner", action=argparse.BooleanOptionalAction, default=None,
+                       help="Reserve the last round for a controller Reasoner call over unreviewed stored evidence")
+        q.add_argument("--reserve-store-round", action="store_true", default=None,
+                       help="Reserve the last Locator decision for store or call_reasoner before the controller")
+        q.add_argument("--late-store-round", action="store_true", default=None,
+                       help="Experiment C: switch to closing rules only when preparing round 13")
+        q.add_argument("--show-unread-candidates", action="store_true", default=None,
+                       help="Show high-ranked unread search results in agent_status")
+        protocol = q.add_mutually_exclusive_group()
+        protocol.add_argument("--reasoner-v5c", action="store_true",
+                              help="Use Reasoner v5c with candidate-first Extract v3")
+        protocol.add_argument("--reasoner-v2", action="store_true",
                        help="Use the v2 Reasoner prompt, recovery and analysis-aware scoring")
     q = sub.choices["run"]
     q.add_argument("--doc-id", required=True)
@@ -92,13 +103,16 @@ def configuration(args):
     config = load(args.config)
     if getattr(args, "answerable_only", False):
         config["answerable_only"] = True
+    if args.reasoner_v5c:
+        config["reasoner_v5c"] = True
     if args.reasoner_v2:
         config["reasoner_v2"] = True
     if args.data_dir:
         config = with_data_dir(config, args.data_dir)
     for name in ("samples", "blocks", "images_dir", "crop_root", "captions", "model_path",
                  "max_rounds", "read_page_max", "max_model_len", "max_pixels", "seed",
-                 "wall_seconds", "initial_search", "locator_prompt", "locator_thinking_token_budget"):
+                 "wall_seconds", "initial_search", "controller_final_reasoner", "locator_prompt",
+                 "locator_thinking_token_budget", "reserve_store_round", "late_store_round", "show_unread_candidates"):
         value = getattr(args, name, None)
         if value is not None:
             config[name] = str(value) if isinstance(value, Path) else value

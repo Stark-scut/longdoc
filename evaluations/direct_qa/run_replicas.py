@@ -120,8 +120,9 @@ class Progress:
                 rows = self.cache[shard][1]
             complete = sum(row.get("status") == "complete" for row in rows)
             errors = sum(row.get("status") == "error" for row in rows)
+            not_answered = sum(row.get("status") == "not_answered" for row in rows)
             predicted = sum(row.get("status") == "predicted" for row in rows)
-            done = complete + errors
+            done = complete + errors + not_answered
             rate, elapsed = logged_rate(self.args.output_dir / f"eval{shard}.log")
             if rate is None and self.baseline is not None and monitor_elapsed > 0:
                 change = done - self.baseline[shard]
@@ -129,7 +130,7 @@ class Progress:
                     rate = change / monitor_elapsed
             remaining = max(0, total - done)
             shards.append({"shard": shard, "gpu": self.args.gpu_ids.split(",")[shard].strip(),
-                           "total": total, "complete": complete, "errors": errors,
+                           "total": total, "complete": complete, "errors": errors, "not_answered": not_answered,
                            "generated_waiting_for_extraction": predicted,
                            "processed": done, "remaining": remaining,
                            "questions_per_second": rate, "elapsed_seconds": elapsed,
@@ -139,16 +140,18 @@ class Progress:
         done = sum(shard["processed"] for shard in shards)
         complete = sum(shard["complete"] for shard in shards)
         errors = sum(shard["errors"] for shard in shards)
+        not_answered = sum(shard["not_answered"] for shard in shards)
         eta = None if any(s["eta_seconds"] is None for s in shards) else max(s["eta_seconds"] for s in shards)
         rate = sum(s["questions_per_second"] or 0 for s in shards)
         elapsed = max((s["elapsed_seconds"] or 0 for s in shards), default=0) or monitor_elapsed
         snapshot = {"updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "total": self.total,
-                    "processed": done, "complete": complete, "errors": errors,
+                    "processed": done, "complete": complete, "errors": errors, "not_answered": not_answered,
                     "remaining": max(0, self.total - done), "questions_per_hour": rate * 3600,
                     "elapsed_seconds": elapsed, "eta_seconds": eta, "shards": shards,
                     "note": "processed 包含成功和失败；ETA 按当前各分片吞吐取较慢者估算，文档长度变化会使其波动。"}
         self.bar.n = done
-        status = (f"成功{complete} 失败{errors} | " +
+        status = (f"成功{complete} 失败{errors} " +
+            (f"未作答{not_answered} " if not_answered else "") + "| " +
             " ".join(f"G{s['gpu']} {s['processed']}/{s['total']}" for s in shards) +
             f" | {rate * 3600:.1f}题/h | 耗时{duration(elapsed)} ETA {duration(eta)}")
         self.bar.bar_format = "{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [" + status + "]"
@@ -233,7 +236,7 @@ def merge_results(args, samples, selected):
     })
     evaluation.report(merged, output)
     print(f"合并结果：{output}", flush=True)
-    return 0 if all(s.get("status") == "complete" for s in merged) else 1
+    return 0 if all(s.get("status") in {"complete", "not_answered"} for s in merged) else 1
 
 
 def main(argv=None):
@@ -255,7 +258,12 @@ def main(argv=None):
     parser.add_argument("--model-path", type=Path, default=WORKDIR.parent / "models/Qwen3.5-9B")
     parser.add_argument("--input", type=Path, default=evaluation.ROOT / "data/mmlongbench/samples.json")
     parser.add_argument("--images-dir", type=Path, default=evaluation.ROOT / "data/mmlongbench/images_1024")
+    parser.add_argument("--doclens-input", action="store_true",
+                        help="Group each gold page as screenshot, Markdown and crops")
     parser.add_argument("--evidence-ocr-crops", action="store_true")
+    parser.add_argument("--agent-reasoner-v2", action="store_true")
+    parser.add_argument("--candidate-prompt", type=Path, help="Candidate-first extraction prompt for Agent Reasoner")
+    parser.add_argument("--reasoner-prompt", type=Path)
     parser.add_argument("--blocks", type=Path)
     parser.add_argument("--crop-root", type=Path)
     parser.add_argument("--output-dir", type=Path,
@@ -301,8 +309,21 @@ def main(argv=None):
     parser.add_argument("--watch", action="store_true", help="只读显示现有任务进度、吞吐和 ETA，不启动或停止服务。")
     parser.add_argument("--progress-interval", type=float, default=5, help="主进度条或 watch 刷新间隔，秒。")
     args = parser.parse_args(argv)
+    if args.candidate_prompt:
+        if not args.agent_reasoner_v2:
+            parser.error("--candidate-prompt requires --agent-reasoner-v2")
+        args.candidate_prompt = args.candidate_prompt.resolve()
+    if args.reasoner_prompt:
+        if not args.agent_reasoner_v2:
+            parser.error("--reasoner-prompt requires --agent-reasoner-v2")
+        args.reasoner_prompt = args.reasoner_prompt.resolve()
     generation_sampling = evaluation.parse_answer_sampling(parser, args)
     evaluation.validate_thinking_budget(parser, args.thinking_token_budget, args.enable_thinking, args.max_tokens)
+    if args.doclens_input and (not args.evidence_ocr_crops or args.agent_reasoner_v2):
+        parser.error("--doclens-input requires direct OCR/crop evaluation")
+    if args.agent_reasoner_v2 and (not args.evidence_ocr_crops or args.enable_thinking or
+                                  generation_sampling != {"temperature": 0.0} or args.extract_temperature != 0):
+        parser.error("Agent Reasoner v2 requires OCR/crop evidence and greedy no-thinking.")
     if (args.watch or args.merge_only) and args.output_dir:
         saved_path = args.output_dir / "run_config.json"
         if saved_path.is_file():
@@ -330,6 +351,8 @@ def main(argv=None):
     args.ports = ",".join(map(str, ports))
     if args.output_dir is None:
         name = f"qwen35_1024_{len(gpus)}replicas_bf16"
+        if args.agent_reasoner_v2:
+            name += "_agent_reasoner_v2"
         if args.enable_thinking:
             name += "_thinking"
         if args.thinking_token_budget is not None:
@@ -449,6 +472,9 @@ def main(argv=None):
                    PYTHONUNBUFFERED="1", PYTHON_BIN=sys.executable)
         env.pop("HF_OVERRIDES", None)
         env.pop("VLLM_ALLOW_LONG_MAX_MODEL_LEN", None)
+        if args.agent_reasoner_v2 or args.doclens_input:
+            # Match the gold E2E launcher and avoid FlashInfer sampling JIT on CUDA 11 hosts.
+            env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         if evidence:
             env["MAX_PAGES"] = str(max(map(len, image_sets)))
         command = [sys.executable, str(Path(__file__).resolve().with_name("evaluate_qwen35_mmlongbench.py")),
@@ -479,6 +505,14 @@ def main(argv=None):
             command += ["--truncate-long-documents", "--input-token-limit", str(args.input_token_limit)]
         if evidence:
             command += ["--evidence-ocr-crops", "--blocks", str(args.blocks), "--crop-root", str(args.crop_root)]
+        if args.doclens_input:
+            command.append("--doclens-input")
+        if args.agent_reasoner_v2:
+            command.append("--agent-reasoner-v2")
+        if args.candidate_prompt:
+            command.extend(("--candidate-prompt", str(args.candidate_prompt)))
+        if args.reasoner_prompt:
+            command.extend(("--reasoner-prompt", str(args.reasoner_prompt)))
         if args.extractor_base_url:
             command += ["--extractor-base-url", args.extractor_base_url]
         if args.extractor_model:
@@ -486,6 +520,8 @@ def main(argv=None):
         if args.dry_run:
             print(f"GPU {gpu}: BF16, TP=1, max_model_len={args.max_model_len}, "
                   f"max_num_seqs={args.max_num_seqs}, cpu_offload_gb={args.cpu_offload_gb}", flush=True)
+            if "VLLM_USE_FLASHINFER_SAMPLER" in env:
+                print(f"VLLM_USE_FLASHINFER_SAMPLER={env['VLLM_USE_FLASHINFER_SAMPLER']}", flush=True)
             print(shlex.join(command), flush=True)
         plans.append((env, command))
     if args.dry_run:
@@ -506,6 +542,12 @@ def main(argv=None):
               if key not in {"limit", "concurrency", "timeout", "ready_timeout", "dry_run", "merge_only"}
               and (value is not None or key not in evaluation.ANSWER_SAMPLING_TYPES)}
     config = json.loads(json.dumps(config, default=str))
+    if not args.doclens_input:
+        config.pop("doclens_input", None)
+    if args.candidate_prompt is None:
+        config.pop("candidate_prompt")
+    if args.reasoner_prompt is None:
+        config.pop("reasoner_prompt")
     config["concurrency"] = args.concurrency
     config["input_sha256"] = hashlib.sha256(args.input.read_bytes()).hexdigest()
     config["num_replicas"] = len(gpus)
@@ -533,7 +575,8 @@ def main(argv=None):
         old_config.setdefault("input_token_limit", 260000)
         old_config.setdefault("enable_thinking", False)
         old_config.setdefault("thinking_token_budget", None)
-        for key, default in (("evidence_ocr_crops", False), ("blocks", None), ("crop_root", None)):
+        for key, default in (("evidence_ocr_crops", False), ("blocks", None), ("crop_root", None),
+                             ("agent_reasoner_v2", False)):
             old_config.setdefault(key, default)
         if ({k: v for k, v in old_config.items() if k not in runtime_keys} !=
                 {k: v for k, v in config.items() if k not in runtime_keys}):

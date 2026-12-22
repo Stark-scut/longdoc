@@ -92,19 +92,45 @@ def port_available(port):
             return False
     return True
 
+class GPUOccupied(ValueError):
+    pass
+
+
 def check_gpus(ids):
-    proc = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free,memory.total,utilization.gpu",
+    deadline = time.monotonic() + int(os.getenv("AGENT_GPU_WAIT_SECONDS", "0"))
+    while True:
+        try:
+            return _check_gpus_once(ids)
+        except GPUOccupied as exc:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"{exc}. Checking again in 5 seconds.", flush=True)
+            time.sleep(5)
+
+
+def _check_gpus_once(ids):
+    strict = os.environ.get("AGENT_REQUIRE_IDLE") == "1"
+    fields = "index,memory.free,memory.total,utilization.gpu" + (",uuid" if strict else "")
+    proc = subprocess.run(["nvidia-smi", "--query-gpu=" + fields,
                            "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True)
+    busy = set()
+    if strict:
+        apps = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader,nounits"],
+                              check=True, capture_output=True, text=True)
+        busy = {uuid.strip() for uuid in apps.stdout.splitlines()}
     found = {}
     for line in proc.stdout.splitlines():
-        i, free, total, utilization = [v.strip() for v in line.split(",")]
-        found[int(i)] = (int(free), int(total), int(utilization))
+        i, free, total, utilization, *uuid = [v.strip() for v in line.split(",")]
+        found[int(i)] = (int(free), int(total), int(utilization), uuid)
     for gpu in ids:
         if gpu not in found:
             raise ValueError("GPU not found: " + str(gpu))
-        free, total, utilization = found[gpu]
-        if free < total * .85 or utilization > 10:
-            raise ValueError(f"GPU {gpu} appears occupied (free={free}/{total} MiB, utilization={utilization}%)")
+        free, total, utilization, uuid = found[gpu]
+        if strict and (not uuid or uuid[0] in busy):
+            raise GPUOccupied(f"GPU {gpu} has a compute process or unknown UUID")
+        if (free < total * .85 or utilization > 10 or
+                (strict and (free <= 47000 or utilization >= 5))):
+            raise GPUOccupied(f"GPU {gpu} appears occupied (free={free}/{total} MiB, utilization={utilization}%)")
         print(f"GPU {gpu}: free={free}/{total} MiB", flush=True)
 
 @contextlib.contextmanager
@@ -154,7 +180,7 @@ def stop_groups(processes, sig, grace):
         except subprocess.TimeoutExpired:
             pass
 
-def wait_ready(servers, ports, config, timeout):
+def wait_ready(servers, ports, config, timeout, *, expected_models=None):
     deadline = time.monotonic() + timeout
     pending = set(range(len(servers)))
     with httpx.Client(trust_env=False, timeout=3) as client:
@@ -165,7 +191,8 @@ def wait_ready(servers, ports, config, timeout):
                 try:
                     response = client.get(f"http://127.0.0.1:{ports[i]}/v1/models")
                     names = {v["id"] for v in response.json().get("data", [])} if response.is_success else set()
-                    if config["roles"]["locator"]["model"] in names:
+                    expected = expected_models[i] if expected_models else config["roles"]["locator"]["model"]
+                    if expected in names:
                         pending.remove(i)
                         print(f"Replica {i} ready on :{ports[i]}", flush=True)
                 except (httpx.HTTPError, ValueError):
@@ -175,7 +202,23 @@ def wait_ready(servers, ports, config, timeout):
                     raise TimeoutError("vLLM readiness timeout")
                 time.sleep(.5)
 
-def launch(args, config):
+def service_plan(config, groups, ports, dedicated_reasoner=None):
+    """Extra role servers are not additional document queues or Locator replicas."""
+    services = [(group, port, config) for group, port in zip(groups, ports, strict=True)]
+    if dedicated_reasoner is not None:
+        gpu, port = dedicated_reasoner
+        roles = config["roles"]
+        spec = roles["reasoner"]
+        if (gpu < 0 or any(gpu in g for g in groups) or port in ports or not 1 <= port <= 65535
+                or spec["url"] != f"http://127.0.0.1:{port}/v1"
+                or spec["url"] in (roles["locator"]["url"], roles["extractor"]["url"])):
+            raise ValueError("Dedicated Reasoner requires a separate GPU, port and endpoint")
+        # server_command obtains its primary served name from the locator field.
+        dedicated = dict(config, model_path=spec["checkpoint"], roles={"locator": spec})
+        services.append(([gpu], port, dedicated))
+    return services
+
+def launch(args, config, *, dedicated_reasoner=None):
     root = Path(args.output_dir).resolve()
     source_dir = Path(__file__).resolve().parent
     if root == source_dir or source_dir in root.parents:
@@ -192,6 +235,11 @@ def launch(args, config):
     tp = args.tensor_parallel_size
     ids, ports = gpu_ports(args.gpu_ids, args.ports, local, tp)
     groups = gpu_groups(ids, tp)
+    if dedicated_reasoner is not None and not local:
+        raise ValueError("A dedicated local Reasoner requires local serving")
+    services = service_plan(config, groups, ports, dedicated_reasoner) if local else []
+    commands = [server_command(cfg, port, args.concurrency_per_gpu, args.max_num_seqs, len(group))
+                for group, port, cfg in services]
     replicas = len(ports)
     answerable_only = config.get("answerable_only", False)
     if args.dry_run:
@@ -211,8 +259,7 @@ def launch(args, config):
                           "replicas": [{"replica": i, "questions": len(part),
                                         "documents": len({by_index[n] for n in part})}
                                        for i, part in enumerate(partitions)],
-                          "commands": [server_command(config, p, args.concurrency_per_gpu, args.max_num_seqs, tp)
-                                       for p in ports] if local else [],
+                          "commands": commands, "server_gpu_groups": [s[0] for s in services],
                           "config": config, "writes": False}, ensure_ascii=False, indent=2))
         return 0
     root.mkdir(parents=True, exist_ok=True)
@@ -248,11 +295,12 @@ def launch(args, config):
             raise ValueError("Saved snapshot predates document queues/path references; use a new output directory "
                              "or resume with --shard-strategy sample --asset-mode copy and its original config")
         if local:
-            if not (Path(config["model_path"]) / "config.json").is_file():
-                raise ValueError("Missing model config.json: " + config["model_path"])
-            if any(not port_available(p) for p in ports):
+            for _, _, cfg in services:
+                if not (Path(cfg["model_path"]) / "config.json").is_file():
+                    raise ValueError("Missing model config.json: " + cfg["model_path"])
+            if any(not port_available(port) for _, port, _ in services):
                 raise ValueError("A requested port is occupied; existing services will not be stopped")
-            check_gpus(ids)
+            check_gpus([gpu for group, _, _ in services for gpu in group])
         partitions, assignments = work_plan(cases, pending, replicas, args.concurrency_per_gpu, args.shard_strategy)
         runtime = {"run_id": uuid.uuid4().hex, "gpu_ids": ids, "gpu_groups": groups,
                    "tensor_parallel_size": tp, "ports": ports, "local_servers": local, "map_replicas": local or args.ports is not None,
@@ -261,6 +309,8 @@ def launch(args, config):
                    "shard_strategy": args.shard_strategy, "document_window": args.document_window,
                    "asset_mode": args.asset_mode,
                    "stage": args.stage, "retry_failed": args.retry_failed, "created_at": stamp()}
+        if dedicated_reasoner is not None:
+            runtime["dedicated_reasoner"] = dict(zip(("gpu", "port"), dedicated_reasoner))
         if args.shard_strategy == "document":
             runtime["replica_indices"] = {str(i): part for i, part in enumerate(partitions)}
             runtime["queues"] = {}
@@ -281,7 +331,7 @@ def launch(args, config):
         try:
             with interrupt_handler():
                 if local:
-                    for i, group in enumerate(groups):
+                    for i, (group, port, _) in enumerate(services):
                         folder = root / f"server{i}"; folder.mkdir(exist_ok=True)
                         handle = (folder / "server.log").open("a"); handles.append(handle)
                         cache = tempfile.mkdtemp(prefix="longdoc_vllm_"); caches.append(cache)
@@ -292,14 +342,15 @@ def launch(args, config):
                         env["LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:" + env.get("LIBRARY_PATH", "")
                         for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NPROC_PER_NODE") :
                             env.pop(key, None)
-                        command = server_command(config, ports[i], args.concurrency_per_gpu, args.max_num_seqs, tp)
+                        command = commands[i]
                         process = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
                         servers.append(process)
-                        record = {"pid": process.pid, "gpu_ids": group, "tensor_parallel_size": tp, "command": command}
-                        if tp == 1:
+                        record = {"pid": process.pid, "gpu_ids": group, "tensor_parallel_size": len(group), "command": command}
+                        if len(group) == 1:
                             record["gpu"] = group[0]
                         atomic(folder / "launch.json", record)
-                    wait_ready(servers, ports, config, args.ready_timeout)
+                    wait_ready(servers, [s[1] for s in services], config, args.ready_timeout,
+                               expected_models=[cfg["roles"]["locator"]["model"] for _, _, cfg in services])
                 folder = root / "workers"; folder.mkdir(exist_ok=True)
                 for key, indices in assignments.items():
                     if not indices:

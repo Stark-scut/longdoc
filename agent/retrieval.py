@@ -1,7 +1,9 @@
 """Validate a ColEmbed index and call the shared page-ranking service."""
 
 import math
+import os
 from pathlib import Path
+import time
 
 import httpx
 
@@ -45,10 +47,23 @@ def verify_manifest_images(manifest, inventory):
             raise ValueError(f"ColEmbed index images do not match evaluation pages: {doc}")
 
 
+def _request(send, *args, **kwargs):
+    # Only the recovery launcher opts in. The original server may exit when its
+    # last Agent finishes. Retrying a read-only query across the handoff is safe.
+    deadline = time.monotonic() + int(os.getenv("COLEMBED_RECONNECT_SECONDS", "0"))
+    while True:
+        try:
+            return send(*args, **kwargs)
+        except httpx.TransportError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
 def check_service(config):
     try:
         with httpx.Client(trust_env=False, timeout=5) as client:
-            response = client.get(config["url"] + "/health")
+            response = _request(client.get, config["url"] + "/health")
             response.raise_for_status()
             if response.json().get("index_id") != config["index_id"]:
                 raise ValueError("ColEmbed service is using a different page index")
@@ -59,7 +74,7 @@ def check_service(config):
 def rank_pages(config, doc_id, query, top_k, valid_pages):
     try:
         with httpx.Client(trust_env=False, timeout=120) as client:
-            response = client.post(config["url"] + "/search", json={
+            response = _request(client.post, config["url"] + "/search", json={
                 "doc_id": doc_id, "query": query, "top_k": top_k, "index_id": config["index_id"],
             })
             response.raise_for_status()

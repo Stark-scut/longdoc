@@ -10,6 +10,18 @@ from .retrieval import rank_pages
 INITIAL_SEARCH_SOURCE = "controller_initial_search"
 REASONER_ARGUMENTS = {"scope": "all"}
 
+def locator_actions(config, evidence, round_number):
+    """Restrict the last decisions only. None leaves the normal protocol in force."""
+    if not (config.get("reserve_store_round") or config.get("late_store_round")):
+        return None
+    if round_number == config["max_rounds"] - 2 and not evidence.read_pages:
+        return ("read_page",)
+    if round_number == config["max_rounds"] - 1:
+        if evidence.pages:
+            return ("store", "call_reasoner")
+        return ("store",) if evidence.read_pages else ()
+    return None
+
 def schemas(max_pages):
     def function(name, description, properties, required):
         return {"type": "function", "function": {"name": name, "description": description,
@@ -37,18 +49,27 @@ class Tools:
         self.reasoner_protocol_failure = None
         self.count = 0
         self.counts = Counter()
+        self.candidate_ranks = {}
+
+    def unread_candidates(self, limit=5):
+        # Compare ranks within searches, never raw scores across different queries.
+        ranked = sorted((rank, source, page) for page, (rank, source) in self.candidate_ranks.items()
+                        if page not in self.evidence.read_pages)
+        return [{"page": page, "source": source, "rank": rank} for rank, source, page in ranked[:limit]]
 
     def initial_search(self):
         args = {"query": self.question, "top_k": min(10, len(self.evidence.document.pages))}
         call = {"function": {"name": "search", "arguments": json.dumps(args, ensure_ascii=False)}}
         return self.execute(call, controller_initial=True)
 
-    def execute(self, call, *, observed_read_pages=None, controller_initial=False):
+    def execute(self, call, *, observed_read_pages=None, controller_initial=False, allowed=None):
         started = time.monotonic() if controller_initial else None
         self.count += 1
         name = call["function"]["name"]
         self.counts[name] += 1
         try:
+            if allowed is not None and name not in allowed:
+                raise Failure("round_restriction", "Allowed tools this round: " + ", ".join(allowed), True)
             try:
                 args = json.loads(call["function"].get("arguments") or "{}")
             except (ValueError, TypeError) as exc:
@@ -70,6 +91,13 @@ class Tools:
                     result = document.search_hits(set(tokens(query)), ranking)
                 else:
                     result = document.search(query, top)
+                if self.config.get("show_unread_candidates"):
+                    source = "initial" if controller_initial else "supplementary"
+                    for rank, hit in enumerate(result, 1):
+                        page = hit["page"]
+                        candidate = (rank, source)
+                        if page not in self.candidate_ranks or candidate < self.candidate_ranks[page]:
+                            self.candidate_ranks[page] = candidate
             elif name == "read_page":
                 pages = args.get("pages")
                 if (set(args) != {"pages"} or not isinstance(pages, list) or
@@ -93,7 +121,8 @@ class Tools:
             elif name == "call_reasoner":
                 if args != REASONER_ARGUMENTS:
                     raise Failure("invalid_arguments", 'call_reasoner requires exactly {"scope":"all"}', True)
-                result = reason(self.question, self.evidence, self.client, v2=self.config.get("reasoner_v2", False))
+                result = reason(self.question, self.evidence, self.client,
+                                v2=self.config.get("reasoner_v2", False) or self.config.get("reasoner_v5c", False))
                 self.last_reason = result
             else:
                 raise Failure("unknown_tool", name, True)

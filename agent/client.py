@@ -33,7 +33,7 @@ class Client:
         self.http = httpx.Client(transport=transport, trust_env=False)
     def close(self):
         self.http.close()
-    def complete(self, role, messages, tools=None, *, tool_choice=None, allow_truncated=False):
+    def request_body(self, role, messages, tools=None, *, tool_choice=None):
         spec = self.config["roles"][role]
         body = {"model": spec["model"], "messages": copy.deepcopy(messages),
                 "max_tokens": spec["max_tokens"], "temperature": 0, "seed": self.config["seed"],
@@ -49,6 +49,11 @@ class Client:
             choice = tool_choice if tool_choice is not None else (
                 self.config["locator_tool_choice"] if role == "locator" else "auto")
             body.update(tools=tools, tool_choice=copy.deepcopy(choice), parallel_tool_calls=True)
+        return body
+
+    def complete(self, role, messages, tools=None, *, tool_choice=None, allow_truncated=False):
+        spec = self.config["roles"][role]
+        body = self.request_body(role, messages, tools, tool_choice=tool_choice)
         for attempt in range(self.config["request_attempts"]):
             remaining = None if self.deadline is None else self.deadline - time.monotonic()
             if remaining is not None and remaining <= 0:

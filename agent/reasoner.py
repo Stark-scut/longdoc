@@ -4,6 +4,7 @@ from .client import Failure, completed
 
 PROMPT = (Path(__file__).parent / "prompts/reasoner.txt").read_text()
 V2_PROMPT = Path(__file__).parent / "prompts/reasoner_v2.txt"
+V5C_PROMPT = V2_PROMPT.with_name("reasoner_v5c.txt")
 
 
 class ReasonerProtocolFailure(Failure):
@@ -17,13 +18,18 @@ def reason(question, evidence, client, *, v2=False):
     snapshot = evidence.snapshot()
     if not snapshot.pages:
         raise Failure("empty_evidence", "Store relevant read pages in evidence memory before calling Reasoner", True)
-    parts = [{"type": "text", "text": "Question: " + question}]
-    parts.extend(evidence.render(snapshot))
-    messages = [{"role": "system", "content": V2_PROMPT.read_text() if v2 else PROMPT},
+    result = reason_from_parts(question, evidence.render(snapshot), client, v2=v2)
+    return {**result, "evidence_version": snapshot.version, "_input_pages": list(snapshot.pages)}
+
+
+def reason_from_parts(question, evidence_parts, client, *, v2=False):
+    parts = [{"type": "text", "text": "Question: " + question}, *evidence_parts]
+    prompt = V5C_PROMPT if v2 and client.config.get("reasoner_v5c") else V2_PROMPT
+    messages = [{"role": "system", "content": prompt.read_text() if v2 else PROMPT},
                 {"role": "user", "content": parts}]
     result = reason_v2(client, messages) if v2 else client.json("reasoner", messages)
     validate_result(result)
-    return {**result, "evidence_version": snapshot.version, "_input_pages": list(snapshot.pages)}
+    return result
 
 
 def reason_v2(client, messages):
